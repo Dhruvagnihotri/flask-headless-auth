@@ -66,7 +66,9 @@ from .managers.audit_manager import (
 from .managers.hooks_manager import HooksManager
 
 # Export utilities
-from .utils.redirect import validate_redirect_url
+from .utils.redirect import validate_redirect_url, get_allowed_redirect_origins
+from .utils.validation import is_valid_email_format
+from .oauth.providers import get_provider_status
 
 # Export db for convenience
 from .extensions import db
@@ -106,6 +108,9 @@ __all__ = [
     
     # Utilities
     'validate_redirect_url',
+    'get_allowed_redirect_origins',
+    'is_valid_email_format',
+    'get_provider_status',
     
     # Version
     '__version__',

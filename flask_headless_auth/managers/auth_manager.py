@@ -1,5 +1,7 @@
+import secrets
+from datetime import datetime, timedelta
 from flask_headless_auth.interfaces import UserDataAccess
-from flask import jsonify
+from flask import jsonify, current_app
 from flask_headless_auth.managers.user_manager import UserManager
 from flask_headless_auth.managers.token_manager import TokenManager
 from flask_headless_auth.managers.oauth_manager import OAuthManager
@@ -11,6 +13,7 @@ logger = logging.getLogger(__name__)
 class AuthManager:
     def __init__(self, user_data_access: UserDataAccess, cache=None,
                  blueprint_name='authsvc', post_login_redirect_url='http://localhost:3000'):
+        self.user_data_access = user_data_access
         self.cache = cache  # Cache is optional
         self.user_manager = UserManager(user_data_access, cache=cache)
         self.token_manager = TokenManager(user_data_access, cache=cache)
@@ -113,3 +116,100 @@ class AuthManager:
 
     def confirm_email(self, token):
         return self.user_manager.confirm_email(token)
+
+    # OAuth one-time code exchange (AUTHSVC_OAUTH_TOKEN_TRANSPORT='code')
+    def exchange_oauth_code(self, code):
+        return self.token_manager.exchange_oauth_code(code)
+
+    # ------------------------------------------------------------------
+    # MFA (email/SMS one-time code; delivery via the send_mfa_code hook)
+    # ------------------------------------------------------------------
+
+    def start_mfa_challenge(self, user):
+        """Create a one-time MFA code for ``user`` and hand it to send_mfa_code.
+
+        Before 0.3.0 /login answered "MFA token sent" for mfa_enabled users
+        without ever creating or sending a code, so those users could never
+        finish logging in.
+        """
+        hooks = self.user_manager._get_hooks()
+        if not (hooks and hooks.has_hooks('send_mfa_code')):
+            return jsonify({
+                'error': 'MFA delivery not configured. Register a send_mfa_code hook.',
+                'error_code': 'MFA_NOT_CONFIGURED',
+            }), 501
+
+        ttl = int(current_app.config.get('AUTHSVC_MFA_CODE_TTL', 300))
+        code = f"{secrets.randbelow(10 ** 6):06d}"
+        invalidate = getattr(self.user_data_access, 'invalidate_mfa_tokens', None)
+        if invalidate is not None:
+            invalidate(user['id'])  # one live code per user
+        self.user_data_access.create_mfa_token(
+            user['id'], code, datetime.utcnow() + timedelta(seconds=ttl))
+        hooks.fire('send_mfa_code', user, code)
+        return jsonify({
+            'message': 'MFA token sent to your registered contact',
+            'mfa_required': True,
+        }), 200
+
+    def complete_mfa_challenge(self, email, token):
+        """Verify an MFA code and, on success, issue tokens like /login."""
+        invalid = (jsonify({'error': 'Invalid MFA token'}), 400)
+        if not isinstance(email, str) or not isinstance(token, str) or not email or not token:
+            return invalid
+        user = self.user_data_access.find_user_by_email(email)
+        if not user:
+            # Same answer as a wrong code: no account enumeration.
+            return invalid
+        if not user.get('is_active', True):
+            return jsonify({
+                'error': 'Your account has been deactivated. Contact your administrator.',
+                'error_code': 'ACCOUNT_DEACTIVATED',
+            }), 403
+
+        hooks = self.user_manager._get_hooks()
+        if hooks and hooks.has_hooks('before_mfa_verify'):
+            try:
+                hooks.fire('before_mfa_verify', user, token)
+            except ValueError as exc:
+                return jsonify({'error': str(exc)}), 400
+
+        if not self.verify_mfa_authsvc(user, token.strip()):
+            self._record_mfa_failure(user)
+            return invalid
+
+        if hooks and hooks.has_hooks('after_mfa_verify'):
+            hooks.fire('after_mfa_verify', user)
+        return self.generate_token_and_set_cookies(user, audit_action='user.mfa_verified')
+
+    def _record_mfa_failure(self, user):
+        """Cap guesses per code: after AUTHSVC_MFA_MAX_ATTEMPTS failures inside
+        the code lifetime every outstanding code is destroyed (a 6-digit code
+        with unlimited guesses is brute-forceable). Without the audit log to
+        count failures, one wrong guess burns the code."""
+        from flask_headless_auth.managers.user_manager import _get_audit_manager
+        invalidate = getattr(self.user_data_access, 'invalidate_mfa_tokens', None)
+        audit_mgr = _get_audit_manager()
+        max_attempts = int(current_app.config.get('AUTHSVC_MFA_MAX_ATTEMPTS', 5))
+        exhausted = True
+        if audit_mgr:
+            audit_mgr.log_event(action='user.mfa_failed', user_id=user['id'], success=False)
+            try:
+                ttl = int(current_app.config.get('AUTHSVC_MFA_CODE_TTL', 300))
+                cutoff = datetime.utcnow() - timedelta(seconds=ttl)
+                failures = audit_mgr.AuditLog.query.filter(
+                    audit_mgr.AuditLog.action == 'user.mfa_failed',
+                    audit_mgr.AuditLog.actor_user_id == user['id'],
+                    audit_mgr.AuditLog.timestamp >= cutoff,
+                ).count()
+                exhausted = failures >= max_attempts
+            except Exception:
+                exhausted = True
+        if exhausted and invalidate is not None:
+            try:
+                invalidate(user['id'])
+            except Exception:
+                try:
+                    self.user_data_access.db.session.rollback()
+                except Exception:
+                    pass

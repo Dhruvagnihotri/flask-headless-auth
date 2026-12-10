@@ -55,11 +55,12 @@ def get_limiter():
     """Get or create limiter instance."""
     global _limiter
     if _limiter is None:
-        _limiter = Limiter(
-            key_func=get_remote_address,
-            default_limits=["50000 per day", "5000 per hour"]
-            # Note: RATELIMIT_DEFAULT from config can override this when init_app is called
-        )
+        # No default_limits here on purpose: Flask-Limiter gives constructor
+        # limits precedence over the RATELIMIT_DEFAULT config key, so the old
+        # hard-coded ["50000 per day", "5000 per hour"] silently ignored every
+        # app's own RATELIMIT_DEFAULT. The same default now comes from
+        # config.DEFAULT_CONFIG via app.config.setdefault, which apps override.
+        _limiter = Limiter(key_func=get_remote_address)
     return _limiter
 
 

@@ -223,7 +223,14 @@ def test_grace_window_itself_is_enforced_not_just_the_full_inactivity_cutoff(cli
     AUTHSVC_REFRESH_REUSE_GRACE_SECONDS (30s default), but nowhere near any
     realistic inactivity timeout - and confirms it's still rejected. This
     test fails if the grace-window condition were deleted (an unconditional
-    `if fallback:` would accept this and return True)."""
+    `if fallback:` would accept this and return True).
+
+    0.3.0: touch_session also accepts a token from the LATEST rotation round
+    (iat >= last_activity - grace), which covers the out-of-order response
+    race. A genuinely stale token was issued in an EARLIER round, i.e. before
+    the last rotation, so the forged token's iat is set to predate it; a token
+    forged "now" would look like it came from the latest round."""
+    import time
     from datetime import datetime, timedelta
     from flask_jwt_extended import create_refresh_token, decode_token
 
@@ -241,8 +248,10 @@ def test_grace_window_itself_is_enforced_not_just_the_full_inactivity_cutoff(cli
         session_row.last_activity = datetime.utcnow() - timedelta(seconds=31)
         audit_mgr.db.session.commit()
 
+        # Issued two minutes ago: one rotation round before last_activity.
         stale_token = create_refresh_token(
-            identity=identity, additional_claims={"session_id": session_id}
+            identity=identity,
+            additional_claims={"session_id": session_id, "iat": int(time.time()) - 120},
         )
 
     resp = client.post(

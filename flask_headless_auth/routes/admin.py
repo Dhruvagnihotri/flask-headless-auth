@@ -26,15 +26,10 @@ logger = logging.getLogger(__name__)
 
 
 def _is_admin(claims):
-    """
-    Check admin access using RBAC config.
-    Works with any role name configured in AUTHSVC_RBAC_ADMIN_ROLE.
-    """
-    role_name = claims.get('role_name')
-    if not role_name:
-        return False
-    admin_role = current_app.config.get('AUTHSVC_RBAC_ADMIN_ROLE', 'admin')
-    return role_name == admin_role
+    """Admin access per AUTHSVC_RBAC_ADMIN_ROLE, checked against the DB
+    (see rbac_manager.is_admin_claims), not the token's role_name claim."""
+    from flask_headless_auth.managers.rbac_manager import is_admin_claims
+    return is_admin_claims(claims)
 
 
 def _require_admin():
@@ -147,11 +142,16 @@ def create_admin_blueprint(user_model, audit_manager,
             return err
 
         data = request.get_json(silent=True) or {}
-        email = data.get('email', '').strip()
-        password = data.get('password', '').strip()
+        email = data.get('email') if isinstance(data.get('email'), str) else ''
+        password = data.get('password') if isinstance(data.get('password'), str) else ''
+        email, password = email.strip(), password.strip()
 
         if not email or not password:
             return jsonify({'error': 'email and password are required'}), 400
+
+        from flask_headless_auth.utils.validation import is_valid_email_format
+        if not is_valid_email_format(email):
+            return jsonify({'error': 'Invalid email format'}), 400
 
         # Check for duplicate
         existing = user_model.query.filter_by(email=email).first()
@@ -179,7 +179,7 @@ def create_admin_blueprint(user_model, audit_manager,
                     if role_obj:
                         resolved_role_id = role_obj.id
             except Exception:
-                pass  # Fall through — role won't be set
+                pass  # Fall through; role won't be set
 
         # Build user kwargs from data (only accepted fields)
         allowed_fields = {
@@ -302,20 +302,25 @@ def create_admin_blueprint(user_model, audit_manager,
         # Revoke all sessions first
         sessions_revoked = audit_manager.revoke_all_user_sessions(uid)
 
-        if hard_delete:
-            _db().session.delete(user)
-            _db().session.commit()
-            action = 'user.hard_deleted'
-        else:
-            # Soft-delete: deactivate + anonymise email to free the address
-            user.is_active = False
-            user.email = f'deleted_{uid}@deactivated.local'
-            if hasattr(user, 'first_name'):
-                user.first_name = 'Deleted'
-            if hasattr(user, 'last_name'):
-                user.last_name = 'User'
-            _db().session.commit()
-            action = 'user.soft_deleted'
+        try:
+            if hard_delete:
+                _db().session.delete(user)
+                _db().session.commit()
+                action = 'user.hard_deleted'
+            else:
+                # Soft-delete: deactivate + anonymise email to free the address
+                user.is_active = False
+                user.email = f'deleted_{uid}@deactivated.local'
+                if hasattr(user, 'first_name'):
+                    user.first_name = 'Deleted'
+                if hasattr(user, 'last_name'):
+                    user.last_name = 'User'
+                _db().session.commit()
+                action = 'user.soft_deleted'
+        except Exception as exc:
+            _db().session.rollback()
+            logger.error(f'Admin delete user {uid} failed: {exc}')
+            return jsonify({'error': 'Failed to delete user'}), 500
 
         # Audit log
         audit_manager.log_event(
@@ -376,8 +381,13 @@ def create_admin_blueprint(user_model, audit_manager,
         reason = data.get('reason', 'Banned by admin')
 
         # 1. Deactivate
-        user.is_active = False
-        _db().session.commit()
+        try:
+            user.is_active = False
+            _db().session.commit()
+        except Exception as exc:
+            _db().session.rollback()
+            logger.error(f'Admin ban user {uid} failed: {exc}')
+            return jsonify({'error': 'Failed to ban user'}), 500
 
         # 2. Revoke ALL active sessions (immediate lockout)
         sessions_revoked = audit_manager.revoke_all_user_sessions(uid)
@@ -433,8 +443,13 @@ def create_admin_blueprint(user_model, audit_manager,
         reason = data.get('reason', 'Unbanned by admin')
 
         # Reactivate
-        user.is_active = True
-        _db().session.commit()
+        try:
+            user.is_active = True
+            _db().session.commit()
+        except Exception as exc:
+            _db().session.rollback()
+            logger.error(f'Admin unban user {uid} failed: {exc}')
+            return jsonify({'error': 'Failed to unban user'}), 500
 
         # Audit log
         audit_manager.log_event(

@@ -4,8 +4,35 @@ from sqlalchemy.exc import IntegrityError
 import uuid
 import logging
 from flask_headless_auth.interfaces import UserDataAccess
+from flask_headless_auth.utils.validation import EMAIL_PATTERN, is_valid_email_format  # noqa: F401 (re-exported)
+from flask_headless_auth.utils.redirect import validate_redirect_url
 
 logger = logging.getLogger(__name__)
+
+#: Profile fields a user may change about themselves via POST /update_user
+#: when AUTHSVC_USER_UPDATABLE_FIELDS is not configured. Anything else (role_id,
+#: is_verified, provider, billing/quota/tenant columns an app adds to its own
+#: User model, ...) is silently ignored. Before 0.3.0 this was a denylist, so
+#: every app-specific column was user-writable.
+DEFAULT_USER_UPDATABLE_FIELDS = frozenset({
+    'first_name', 'last_name', 'phone_number', 'phone', 'date_of_birth',
+    'profile_picture_url', 'profile_picture', 'bio', 'occupation',
+    'address', 'city', 'state', 'country', 'zip_code',
+})
+
+#: Never writable through /update_user, even if an app lists them in
+#: AUTHSVC_USER_UPDATABLE_FIELDS (they have dedicated, verified flows).
+NEVER_USER_UPDATABLE_FIELDS = frozenset({
+    'id', 'email', 'password_hash', 'role_id', 'role', 'provider',
+    'is_verified', 'is_active', 'mfa_enabled', 'created_at', 'updated_at',
+    'last_login_at', 'kyc_status', 'tenant_id',
+})
+
+
+def _user_updatable_fields():
+    configured = current_app.config.get('AUTHSVC_USER_UPDATABLE_FIELDS')
+    fields = set(configured) if configured else set(DEFAULT_USER_UPDATABLE_FIELDS)
+    return fields - NEVER_USER_UPDATABLE_FIELDS
 
 
 def _get_audit_manager():
@@ -52,15 +79,39 @@ class UserManager:
             pass
         return None
 
+    @staticmethod
+    def _revoke_other_sessions(user_id):
+        audit_mgr = _get_audit_manager()
+        if not audit_mgr:
+            return
+        current_session_id = None
+        try:
+            from flask_jwt_extended import get_jwt
+            current_session_id = get_jwt().get('session_id')
+        except Exception:
+            pass
+        audit_mgr.revoke_all_user_sessions(
+            user_id, except_session_id=current_session_id, reason='password_change')
+
     def register_user(self, user_data):
         # Handle legacy format where frontend might send array  
         if isinstance(user_data, list) and user_data:
             user_data = user_data[0]
+        if not isinstance(user_data, dict):
+            return jsonify({'error': 'Email and password are required'}), 400
         if not user_data.get('email') or not user_data.get('password'):
             return jsonify({'error': 'Email and password are required'}), 400
+        if not isinstance(user_data.get('password'), str):
+            return jsonify({'error': 'Email and password are required'}), 400
+
+        if not is_valid_email_format(user_data['email']):
+            return jsonify({'error': 'Invalid email format'}), 400
 
         # --- before_signup hook (Supabase parity) ---
-        # Allows apps to validate/reject signups (e.g., domain restriction)
+        # Allows apps to validate/reject signups (e.g., domain restriction).
+        # The hook sees the full request body and may add/override fields.
+        client_data = dict(user_data)
+        user_data = dict(user_data)
         hooks = self._get_hooks()
         if hooks and hooks.has_hooks('before_signup'):
             try:
@@ -68,12 +119,28 @@ class UserManager:
             except ValueError as exc:
                 return jsonify({'error': str(exc)}), 400
 
+        # Clients must not choose their own privileges or verification state
+        # at signup. create_user() maps arbitrary keys onto model columns, so
+        # before 0.3.0 a POST /register body could set role_id (e.g. the admin
+        # role), provider, or any app-specific column (quota, plan, tenant).
+        # Keep client-sent keys only if they're profile fields; keep anything
+        # a before_signup hook added or changed (server-side decision).
+        allowed_signup_keys = {'email', 'password'} | _user_updatable_fields()
+        user_data = {
+            k: v for k, v in user_data.items()
+            if k in allowed_signup_keys or k not in client_data or client_data[k] is not v
+        }
+        if not is_valid_email_format(user_data.get('email')):
+            return jsonify({'error': 'Invalid email format'}), 400
+
         existing_user = self.user_data_access.find_user_by_email(user_data['email'])
         if existing_user:
             return jsonify({'error': 'Email is already registered'}), 400
 
-        user_data['password_hash'] = self.user_data_access.set_password(user_data.get('password'))
-        user_data['role_id'] = user_data.get('role_id', None)
+        user_data['password_hash'] = self.user_data_access.set_password(user_data.pop('password'))
+        # Local signups have always been created with role_id=None (OAuth
+        # signups get 2); a before_signup hook may still choose one.
+        user_data.setdefault('role_id', None)
         user_data['is_verified'] = False  # Add verification flag
 
         logger.debug(f"Creating user with email: {user_data.get('email')}")
@@ -101,7 +168,7 @@ class UserManager:
         
         # Fire send_verification_email hook (app handles actual delivery).
         # The hook receives (user_dict, token).  The consuming app is
-        # responsible for building the full verification URL — the library
+        # responsible for building the full verification URL. The library
         # never constructs frontend URLs (avoids Origin-header spoofing).
         hooks = self._get_hooks()
         if hooks and hooks.has_hooks('send_verification_email'):
@@ -113,7 +180,7 @@ class UserManager:
             except Exception as e:
                 logger.warning(f"send_verification_email hook failed (non-fatal): {e}")
         else:
-            logger.info("No send_verification_email hook registered — skipping email")
+            logger.info("No send_verification_email hook registered, skipping email")
 
         # Fire send_welcome_email hook (optional, app handles delivery)
         if hooks and hooks.has_hooks('send_welcome_email'):
@@ -198,22 +265,32 @@ class UserManager:
         if not existing_user:
             return jsonify({'error': 'User not found'}), 404
 
+        if not isinstance(user_data, dict):
+            return jsonify({'error': 'Request body must be a JSON object'}), 400
+        user_data = dict(user_data)
+
         # Validation rules
         validation_errors = []
 
-        # Email validation
+        # Email changes go through POST /change-email (password re-check +
+        # re-verification). Changing it here used to keep is_verified=True for
+        # an address the user never proved they own. Sending the unchanged
+        # email back (whole-profile forms) is still fine.
         if 'email' in user_data:
-            if user_data['email'] != existing_user['email']:
-                import re
-                email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
-                if not re.match(email_pattern, user_data['email']):
-                    validation_errors.append('Invalid email format')
-                elif self.user_data_access.find_user_by_email(user_data['email']):
-                    validation_errors.append('Email is already in use')
+            new_email = user_data.pop('email')
+            if isinstance(new_email, str) and new_email.strip().lower() != str(existing_user['email']).lower():
+                if not is_valid_email_format(new_email.strip()):
+                    return jsonify({'error': 'Invalid email format'}), 400
+                return jsonify({
+                    'error': 'Email cannot be changed here. Use the change-email endpoint.',
+                    'error_code': 'USE_CHANGE_EMAIL',
+                }), 400
 
         # Phone validation
         if 'phone_number' in user_data and user_data['phone_number']:
             import re
+            if not isinstance(user_data['phone_number'], str):
+                user_data['phone_number'] = str(user_data['phone_number'])
             phone_pattern = r'^\+?[\d\s\-\(\)]{10,15}$'
             if not re.match(phone_pattern, user_data['phone_number']):
                 validation_errors.append('Invalid phone number format')
@@ -244,20 +321,24 @@ class UserManager:
         # Date validation
         if 'date_of_birth' in user_data and user_data['date_of_birth']:
             try:
-                from datetime import datetime
-                birth_date = datetime.fromisoformat(user_data['date_of_birth'].replace('Z', '+00:00'))
+                birth_date = datetime.fromisoformat(
+                    str(user_data['date_of_birth']).replace('Z', '+00:00')).replace(tzinfo=None)
                 if birth_date > datetime.now():
                     validation_errors.append('Date of birth cannot be in the future')
                 # Check if user is not too old (reasonable limit)
-                if (datetime.now() - birth_date).days > 365 * 150:
+                elif (datetime.now() - birth_date).days > 365 * 150:
                     validation_errors.append('Invalid date of birth')
+                else:
+                    # Date columns need a date object (a raw string fails on
+                    # SQLite and some MySQL drivers mid-flush).
+                    user_data['date_of_birth'] = birth_date.date()
             except (ValueError, TypeError):
                 validation_errors.append('Invalid date format for date of birth')
 
         if validation_errors:
             return jsonify({'error': '; '.join(validation_errors)}), 400
 
-        protected_fields = {'id', 'role_id', 'password_hash', 'created_at', 'provider', 'is_verified', 'is_active', 'mfa_enabled', 'kyc_status', 'last_login_at'}
+        updatable_fields = _user_updatable_fields()
 
         # Handle password update separately (extract before protected-field filter)
         new_password_hash = None
@@ -267,7 +348,7 @@ class UserManager:
             current_password = user_data.pop('current_password', None)
 
             # New password strength check
-            if not new_password or len(new_password) < 6:
+            if not isinstance(new_password, str) or len(new_password) < 6:
                 return jsonify({'error': 'Password must be at least 6 characters'}), 400
 
             # Verify current password for local-auth users. Without this
@@ -288,12 +369,19 @@ class UserManager:
                     )
                     return jsonify({'error': 'Current password is incorrect'}), 400
 
+            hooks = self._get_hooks()
+            if hooks and hooks.has_hooks('before_password_change'):
+                try:
+                    hooks.fire('before_password_change', existing_user['id'], {'method': 'update_user'})
+                except ValueError as exc:
+                    return jsonify({'error': str(exc)}), 400
+
             new_password_hash = self.user_data_access.set_password(new_password)
 
         # Sanitize and prepare update data
         update_data = {}
         for k, v in user_data.items():
-            if k not in protected_fields:
+            if k in updatable_fields:
                 # Sanitize string fields
                 if isinstance(v, str):
                     update_data[k] = v.strip() if v else None
@@ -307,16 +395,23 @@ class UserManager:
         try:
             self.user_data_access.update_user(existing_user['id'], update_data)
         except IntegrityError:
-            # Same check-then-write race as register_user's fix above - two
-            # concurrent profile updates both changing to the same new email
-            # can both pass the find_user_by_email check on line 211 and
-            # both hit update_user, and the loser hits the unique-index
-            # violation with no rollback anywhere in the call chain
-            # (repository.update_user has none either). Roll back and
-            # return the same "already in use" response the pre-check would
-            # have given if it had seen the row in time.
+            # A unique-constraint violation on an app-specific updatable
+            # column (e.g. a unique phone number). Roll back so the session
+            # isn't left poisoned.
             self.user_data_access.db.session.rollback()
-            return jsonify({'error': 'Email is already in use'}), 400
+            return jsonify({'error': 'That value is already in use'}), 400
+        except Exception as exc:
+            self.user_data_access.db.session.rollback()
+            logger.warning(f"update_user failed for user {existing_user['id']}: {exc}")
+            return jsonify({'error': 'Could not update user'}), 400
+
+        if new_password_hash:
+            # A password change logs out every OTHER session (the current one
+            # keeps working), so a stolen session can't outlive the change.
+            self._revoke_other_sessions(existing_user['id'])
+            hooks = self._get_hooks()
+            if hooks and hooks.has_hooks('after_password_change'):
+                hooks.fire('after_password_change', existing_user['id'])
         self.user_data_access.log_user_activity(existing_user['id'], "User details updated")
 
         # --- Automatic audit: log profile update ---
@@ -331,6 +426,15 @@ class UserManager:
         return jsonify({'message': 'User updated successfully', 'user': updated_user}), 200
 
     def login_user(self, user_data):
+        if not isinstance(user_data, dict):
+            user_data = {}
+        # Non-string credentials can't match anything; normalise them so the
+        # lookups/logging below never crash into a 500.
+        if not isinstance(user_data.get('email'), str):
+            user_data = {**user_data, 'email': ''}
+        if not isinstance(user_data.get('password'), str):
+            user_data = {**user_data, 'password': ''}
+
         # --- before_login hook (Supabase parity) ---
         hooks = self._get_hooks()
         if hooks and hooks.has_hooks('before_login'):
@@ -371,9 +475,10 @@ class UserManager:
                 }
 
         # Include password_hash for authentication
-        user = self.user_data_access.find_user_by_email(user_data.get('email'), include_password_hash=True)
+        user = (self.user_data_access.find_user_by_email(user_data.get('email'), include_password_hash=True)
+                if user_data.get('email') else None)
 
-        if not user or not self.user_data_access.verify_password(user['password_hash'], user_data.get('password')):
+        if not user or not self.user_data_access.verify_password(user.get('password_hash'), user_data.get('password')):
             # --- Automatic audit: log failed login attempt ---
             self._log_auth_event(
                 action='user.login_failed',
@@ -425,6 +530,17 @@ class UserManager:
         }
 
     def request_password_reset(self, email, redirect_url=None):
+        # CWE-601: redirect_url is client supplied. Validate it against the
+        # redirect allowlist BEFORE the hook sees it; a rejected value becomes
+        # None so the hook falls back to its own default URL. Without this an
+        # attacker could request a reset for a victim's email with
+        # redirect_url=https://evil.example and the victim's real reset token
+        # would be mailed inside a link to the attacker's host.
+        if redirect_url is not None:
+            redirect_url = validate_redirect_url(redirect_url)
+
+        if not isinstance(email, str) or not email:
+            return jsonify({'message': 'If an account exists, a reset link has been sent.'}), 200
         user = self.user_data_access.find_user_by_email(email)
         if not user:
             # Return same message to prevent email enumeration
@@ -436,9 +552,8 @@ class UserManager:
 
         # Fire send_password_reset_email hook.
         # Signature: (user_dict, token, redirect_url)
-        #   redirect_url is passed through as-is from the route.
-        #   The consuming app is responsible for validating it
-        #   (e.g. against an allowlist) before using it.
+        #   redirect_url is either None or a URL whose origin passed
+        #   validate_redirect_url() above.
         hooks = self._get_hooks()
         if hooks and hooks.has_hooks('send_password_reset_email'):
             try:
@@ -448,7 +563,7 @@ class UserManager:
                 logger.warning(f"send_password_reset_email hook failed (non-fatal): {e}")
         else:
             logger.warning(
-                "No send_password_reset_email hook registered — "
+                "No send_password_reset_email hook registered; "
                 "token created but no email will be sent"
             )
 
@@ -466,20 +581,43 @@ class UserManager:
         """
         Complete the password reset: validate token, update password, invalidate token.
         """
-        if not new_password or len(new_password) < 6:
+        if not isinstance(new_password, str) or len(new_password) < 6:
             return jsonify({'error': 'Password must be at least 6 characters'}), 400
 
-        user_id = self.user_data_access.verify_password_reset_token(token)
-        if not user_id:
-            return jsonify({
-                'error': 'Reset link is invalid or has expired.',
-                'error_code': 'INVALID_TOKEN'
-            }), 400
+        invalid = (jsonify({
+            'error': 'Reset link is invalid or has expired.',
+            'error_code': 'INVALID_TOKEN'
+        }), 400)
+
+        consume = getattr(self.user_data_access, 'consume_password_reset_token', None)
+        if consume is not None:
+            # Atomic validate-and-burn: two concurrent submissions of the same
+            # link can't both reset the password.
+            user_id = consume(token)
+            if not user_id:
+                return invalid
+        else:
+            # Custom UserDataAccess implementations without the atomic method.
+            user_id = self.user_data_access.verify_password_reset_token(token)
+            if not user_id:
+                return invalid
+            self.user_data_access.invalidate_password_reset_token(token)
+
+        hooks = self._get_hooks()
+        if hooks and hooks.has_hooks('before_password_change'):
+            try:
+                hooks.fire('before_password_change', user_id, {'method': 'reset_token'})
+            except ValueError as exc:
+                return jsonify({'error': str(exc)}), 400
 
         new_hash = self.user_data_access.set_password(new_password)
         self.user_data_access.update_user(user_id, {'password_hash': new_hash})
 
-        self.user_data_access.invalidate_password_reset_token(token)
+        # Whoever had a session before the reset (possibly the reason for the
+        # reset) loses it.
+        audit_mgr = _get_audit_manager()
+        if audit_mgr:
+            audit_mgr.revoke_all_user_sessions(user_id, reason='password_reset')
 
         # Clear brute-force lockout so the user can log in immediately
         audit_mgr = _get_audit_manager()
@@ -493,6 +631,9 @@ class UserManager:
             user_id=user_id,
             metadata={'method': 'reset_token'},
         )
+
+        if hooks and hooks.has_hooks('after_password_change'):
+            hooks.fire('after_password_change', user_id)
 
         return jsonify({'message': 'Password has been reset successfully.'}), 200
 
@@ -508,10 +649,8 @@ class UserManager:
         if not new_email or not str(new_email).strip():
             return jsonify({'error': 'New email is required'}), 400
 
-        import re
         new_email = str(new_email).strip().lower()
-        email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
-        if not re.match(email_pattern, new_email):
+        if not is_valid_email_format(new_email):
             return jsonify({'error': 'Invalid email format'}), 400
 
         auth_user = self.user_data_access.find_user_by_email(
@@ -550,10 +689,15 @@ class UserManager:
                 return jsonify({'error': str(exc)}), 400
 
         # Update email and force re-verification
-        self.user_data_access.update_user(user_id, {
-            'email': new_email,
-            'is_verified': False,
-        })
+        try:
+            self.user_data_access.update_user(user_id, {
+                'email': new_email,
+                'is_verified': False,
+            })
+        except IntegrityError:
+            # Lost the check-then-write race on the email unique index.
+            self.user_data_access.db.session.rollback()
+            return jsonify({'error': 'Email is already in use'}), 400
         self.user_data_access.log_user_activity(user_id, "Email address changed")
 
         self._log_auth_event(

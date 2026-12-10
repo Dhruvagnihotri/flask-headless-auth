@@ -42,6 +42,20 @@ class SQLAlchemyUserRepository(UserDataAccess):
     def db(self):
         """Get database instance."""
         return extensions.db or extensions.get_db()
+
+    def _commit(self):
+        """Commit, rolling back on failure so the session is never left poisoned.
+
+        Without the rollback a failed flush/commit leaves the scoped session in
+        "needs rollback" state and every later DB call in the same request
+        (audit log, activity log, a retry) fails with PendingRollbackError,
+        hiding the real error.
+        """
+        try:
+            self.db.session.commit()
+        except Exception:
+            self.db.session.rollback()
+            raise
     
     def _to_dict(self, obj, include_password_hash=False):
         """
@@ -97,7 +111,7 @@ class SQLAlchemyUserRepository(UserDataAccess):
         self.db.session.add(user)
         
         if commit:
-            self.db.session.commit()
+            self._commit()
         
         return self._to_dict(user)
     
@@ -120,11 +134,26 @@ class SQLAlchemyUserRepository(UserDataAccess):
                 setattr(user, key, value)
             
             if commit:
-                self.db.session.commit()
+                self._commit()
     
     def verify_password(self, stored_password: str, provided_password: str) -> bool:
-        """Verify password against hash."""
-        return check_password_hash(stored_password, provided_password)
+        """Verify password against hash.
+
+        Returns False (never raises) when either side is missing or not a
+        string: OAuth-only accounts have ``password_hash = None`` and a
+        malformed login body can send a non-string password. Werkzeug raises
+        AttributeError/TypeError on those, which used to turn a wrong-password
+        401 into a 500.
+        """
+        if not stored_password or not isinstance(stored_password, str):
+            return False
+        if not isinstance(provided_password, str) or not provided_password:
+            return False
+        try:
+            return check_password_hash(stored_password, provided_password)
+        except (ValueError, TypeError, AttributeError):
+            # Unknown/corrupt hash format.
+            return False
     
     def set_password(self, password: str) -> str:
         """Hash password."""
@@ -152,7 +181,7 @@ class SQLAlchemyUserRepository(UserDataAccess):
         if user:
             self.db.session.delete(user)
             if commit:
-                self.db.session.commit()
+                self._commit()
     
     def create_mfa_token(self, user_id: int, token: str, expires_at: datetime, commit: bool = True) -> None:
         """
@@ -164,7 +193,7 @@ class SQLAlchemyUserRepository(UserDataAccess):
         mfa_token = self.MFAToken(user_id=user_id, token=token, expires_at=expires_at)
         self.db.session.add(mfa_token)
         if commit:
-            self.db.session.commit()
+            self._commit()
     
     def verify_mfa_token(self, user_id: int, token: str, commit: bool = True) -> bool:
         """
@@ -179,12 +208,21 @@ class SQLAlchemyUserRepository(UserDataAccess):
             self.MFAToken.expires_at > datetime.utcnow()
         ).first()
         
-        if mfa_token:
-            self.db.session.delete(mfa_token)
-            if commit:
-                self.db.session.commit()
-            return True
-        return False
+        if not mfa_token:
+            return False
+        # Conditional DELETE so two concurrent verifications of the same code
+        # can't both succeed: only the request whose DELETE removes the row wins.
+        deleted = self.MFAToken.query.filter_by(id=mfa_token.id).delete(
+            synchronize_session=False)
+        if commit:
+            self._commit()
+        return deleted == 1
+
+    def invalidate_mfa_tokens(self, user_id: int, commit: bool = True) -> None:
+        """Delete every outstanding MFA code for a user."""
+        self.MFAToken.query.filter_by(user_id=user_id).delete(synchronize_session=False)
+        if commit:
+            self._commit()
     
     def create_password_reset_token(self, user_id: int, token: str, expires_at: datetime, commit: bool = True) -> None:
         """
@@ -200,7 +238,7 @@ class SQLAlchemyUserRepository(UserDataAccess):
         )
         self.db.session.add(reset_token)
         if commit:
-            self.db.session.commit()
+            self._commit()
     
     def verify_password_reset_token(self, token: str) -> Optional[int]:
         """Verify password reset token and return user_id."""
@@ -214,11 +252,33 @@ class SQLAlchemyUserRepository(UserDataAccess):
             return reset_token.user_id
         return None
 
+    def consume_password_reset_token(self, token: str) -> Optional[int]:
+        """Atomically validate AND burn a reset token. Returns user_id or None.
+
+        verify + invalidate as two steps let two concurrent submissions of the
+        same link both pass verification. Here only the request whose DELETE
+        actually removes the row gets the user id.
+        """
+        if not token or not isinstance(token, str):
+            return None
+        reset_token = self.PasswordResetToken.query.filter_by(
+            token=token
+        ).filter(
+            self.PasswordResetToken.expires_at > datetime.utcnow()
+        ).first()
+        if not reset_token:
+            return None
+        user_id = reset_token.user_id
+        deleted = self.PasswordResetToken.query.filter_by(id=reset_token.id).delete(
+            synchronize_session=False)
+        self._commit()
+        return user_id if deleted == 1 else None
+
     def invalidate_password_reset_token(self, token: str, commit: bool = True) -> None:
         """Delete a password reset token so it cannot be reused."""
         self.PasswordResetToken.query.filter_by(token=token).delete()
         if commit:
-            self.db.session.commit()
+            self._commit()
 
     def log_user_activity(self, user_id: int, activity: str, commit: bool = True) -> None:
         """
@@ -231,7 +291,7 @@ class SQLAlchemyUserRepository(UserDataAccess):
             log = self.UserActivityLog(user_id=user_id, activity=activity)
             self.db.session.add(log)
             if commit:
-                self.db.session.commit()
+                self._commit()
         except Exception as e:
             # Fail gracefully if activity logging table schema is outdated
             import logging
@@ -250,7 +310,7 @@ class SQLAlchemyUserRepository(UserDataAccess):
         blacklisted_token = self.BlacklistedToken(jti=jti)
         self.db.session.add(blacklisted_token)
         if commit:
-            self.db.session.commit()
+            self._commit()
     
     def is_token_blacklisted(self, jti: str) -> bool:
         """Check if token is blacklisted."""

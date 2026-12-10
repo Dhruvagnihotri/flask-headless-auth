@@ -32,15 +32,17 @@ logger = logging.getLogger(__name__)
 
 
 def _is_admin(claims):
-    """
-    Check admin access using RBAC config.
-    Works with any role name configured in AUTHSVC_RBAC_ADMIN_ROLE.
-    """
-    role_name = claims.get('role_name')
-    if not role_name:
-        return False
-    admin_role = current_app.config.get('AUTHSVC_RBAC_ADMIN_ROLE', 'admin')
-    return role_name == admin_role
+    """Admin access per AUTHSVC_RBAC_ADMIN_ROLE, checked against the DB
+    (see rbac_manager.is_admin_claims), not the token's role_name claim."""
+    from flask_headless_auth.managers.rbac_manager import is_admin_claims
+    return is_admin_claims(claims)
+
+
+def _int_arg(name, default, maximum=None):
+    value = request.args.get(name, default, type=int)
+    if value is None or value < 0:
+        value = default
+    return min(value, maximum) if maximum is not None else value
 
 
 def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
@@ -58,8 +60,8 @@ def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
         user_id = claims.get('id')
 
         action = request.args.get('action')
-        limit = min(int(request.args.get('limit', 50)), 200)
-        offset = int(request.args.get('offset', 0))
+        limit = _int_arg('limit', 50, 200)
+        offset = _int_arg('offset', 0)
 
         logs = audit_manager.get_audit_logs(
             user_id=user_id, action=action,
@@ -80,8 +82,8 @@ def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
 
         action = request.args.get('action')
         tenant_id = claims.get('tenant_id')
-        limit = min(int(request.args.get('limit', 100)), 1000)
-        offset = int(request.args.get('offset', 0))
+        limit = _int_arg('limit', 100, 1000)
+        offset = _int_arg('offset', 0)
 
         start_date = _parse_date(request.args.get('start_date'))
         end_date = _parse_date(request.args.get('end_date'))
@@ -137,13 +139,15 @@ def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
         """List my active sessions (any authenticated user)."""
         claims = get_jwt()
         user_id = claims.get('id')
-        current_jti = claims.get('jti')
+        current_session_id = claims.get('session_id')
 
         sessions = audit_manager.get_user_sessions(user_id, active_only=True)
         data = []
         for s in sessions:
             d = s.to_dict()
-            d['is_current'] = (s.jti == current_jti)
+            # Session rows hold the REFRESH token's jti, so comparing them to
+            # this access token's jti was always False. session_id is shared.
+            d['is_current'] = bool(current_session_id) and s.session_id == current_session_id
             data.append(d)
 
         return jsonify({'sessions': data, 'count': len(data)}), 200
@@ -176,10 +180,12 @@ def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
         """Logout from all devices except current."""
         claims = get_jwt()
         user_id = claims.get('id')
-        current_jti = claims.get('jti')
 
+        # Keep the CURRENT session: matching on the access token's jti never
+        # matched a session row, so "all except current" used to log the
+        # caller out too.
         count = audit_manager.revoke_all_user_sessions(
-            user_id, except_jti=current_jti)
+            user_id, except_session_id=claims.get('session_id'))
         audit_manager.log_event(
             action='session.revoked_all', user_id=user_id,
             metadata={'count': count},
@@ -199,8 +205,8 @@ def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
         """My application activity history."""
         claims = get_jwt()
         user_id = claims.get('id')
-        limit = min(int(request.args.get('limit', 50)), 200)
-        offset = int(request.args.get('offset', 0))
+        limit = _int_arg('limit', 50, 200)
+        offset = _int_arg('offset', 0)
 
         activities = audit_manager.get_user_activity(
             user_id, limit=limit, offset=offset)
@@ -213,8 +219,12 @@ def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
               methods=['GET'])
     @jwt_required()
     def resource_history(resource_type, resource_id):
-        """Access history for a specific resource."""
-        limit = min(int(request.args.get('limit', 100)), 500)
+        """Access history for a specific resource (admin only, as documented
+        in this module's docstring; it used to be open to any logged-in user,
+        exposing who accessed which records)."""
+        if not _is_admin(get_jwt()):
+            return jsonify({'error': 'Admin access required'}), 403
+        limit = _int_arg('limit', 100, 500)
         history = audit_manager.get_resource_access_history(
             resource_type, resource_id, limit=limit)
 

@@ -11,6 +11,17 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+_warned_query_transport = False
+
+# Flask-Caching backends that live inside one process (or nowhere).
+_PER_PROCESS_CACHE_BACKENDS = frozenset({'SimpleCache', 'NullCache', 'UWSGICache'})
+
+
+def _cache_is_shared(cache):
+    """True when ``cache`` is visible to every worker process."""
+    backend = getattr(cache, 'cache', cache)
+    return type(backend).__name__ not in _PER_PROCESS_CACHE_BACKENDS
+
 
 class AuthSvc:
     """
@@ -144,6 +155,21 @@ class AuthSvc:
         # Set defaults (don't override existing config)
         for key, value in DEFAULT_CONFIG.items():
             app.config.setdefault(key, value)
+
+        # Fail fast on a typo'd transport instead of silently picking one.
+        from flask_headless_auth.managers.token_manager import get_oauth_token_transport
+        transport = get_oauth_token_transport(app.config)
+        global _warned_query_transport
+        if (transport == 'query' and app.config.get('AUTHSVC_ENABLE_OAUTH', True)
+                and not _warned_query_transport):
+            _warned_query_transport = True
+            logger.warning(
+                "AUTHSVC_OAUTH_TOKEN_TRANSPORT='query' is deprecated: OAuth logins that "
+                "deliver tokens in the redirect URL put them in the query string, where "
+                "they leak into browser history, server/proxy logs and Referer headers. "
+                "Upgrade the frontend to @headlesskits/react-headless-auth >= 1.3.0, then "
+                "set AUTHSVC_OAUTH_TOKEN_TRANSPORT='code' (recommended) or 'fragment'. "
+                "'query' remains the default in 0.3.x for backward compatibility.")
     
     def _init_database(self, app):
         """Initialize database."""
@@ -166,7 +192,7 @@ class AuthSvc:
         # or '' for an app on its own dedicated database. _load_config()
         # (called earlier in init_app) already ran app.config.setdefault(...)
         # for every DEFAULT_CONFIG key including AUTHSVC_TABLE_PREFIX, so a
-        # bare .get() here always finds a value — no second inline default
+        # bare .get() here always finds a value, so no second inline default
         # needed (a mismatched one used to live here: 'authsvc_' vs the real
         # default 'authsvc', dead code that only ever misled readers).
         from flask_headless_auth.default_models import create_default_models
@@ -242,13 +268,13 @@ class AuthSvc:
         # Need to capture self to access blacklisted_token_model and db
         blacklisted_token_model = self.blacklisted_token_model
         db = self.db
-        # Deliberately NOT `cache = self.cache` here — _init_jwt runs BEFORE
+        # Deliberately NOT `cache = self.cache` here: _init_jwt runs BEFORE
         # _init_cache_detection in init_app's sequence, so a snapshot taken
         # at this point would always be None, permanently, even after
         # self.cache gets correctly set moments later. Confirmed live
         # (2026-09-19): the write side worked and the key really landed in
         # Redis with the right TTL, but this snapshot bug meant the read
-        # side never once actually checked it — every read silently fell
+        # side never once actually checked it, so every read silently fell
         # through to the DB path, masking the bug because that fallback is
         # also correct, just not the fast path this was built for. `self`
         # is captured by the closure below regardless, so reading
@@ -256,13 +282,13 @@ class AuthSvc:
 
         @self.jwt.token_in_blocklist_loader
         def check_if_token_blacklisted(jwt_header, jwt_payload):
-            # This runs on EVERY JWT-protected request — the hottest path
+            # This runs on EVERY JWT-protected request, the hottest path
             # in the whole app. If a cache (Redis, via Flask-Caching) is
             # configured, it's the sole source of truth: blacklist_token_
             # authsvc (token_manager.py) writes here synchronously on
             # logout with a TTL matching the token's own remaining
             # lifetime, so a cache miss means "not blacklisted," not
-            # "unknown" — this is the standard JWT-revocation pattern and
+            # "unknown". This is the standard JWT-revocation pattern and
             # removes MySQL from this path entirely. Falls back to the
             # original DB query only when no cache is configured, so apps
             # without Redis keep working exactly as before.
@@ -270,7 +296,14 @@ class AuthSvc:
             if self.cache is not None:
                 try:
                     jti = jwt_payload['jti']
-                    return bool(self.cache.get(TokenManager.BLACKLIST_CACHE_KEY.format(jti=jti)))
+                    hit = bool(self.cache.get(TokenManager.BLACKLIST_CACHE_KEY.format(jti=jti)))
+                    # A miss is only authoritative when every worker shares
+                    # the cache (Redis/Memcached/filesystem). With a
+                    # per-process SimpleCache a logout recorded by worker A is
+                    # invisible to worker B, so the revoked token kept working
+                    # there; fall through to the DB in that case.
+                    if hit or _cache_is_shared(self.cache):
+                        return hit
                 except Exception as e:
                     logger.warning(f"Blacklist cache check failed, falling back to DB: {e}")
             try:
@@ -279,7 +312,7 @@ class AuthSvc:
             except Exception as e:
                 # This runs on EVERY JWT-protected request. Without the
                 # rollback, a transient DB error here (not just a schema
-                # mismatch — any dropped connection/deadlock) leaves the
+                # mismatch, any dropped connection/deadlock) leaves the
                 # session poisoned for the rest of this request, and the
                 # exact same failure mode that took down a sibling package's
                 # production app twice (PendingRollbackError cascading to
@@ -459,7 +492,7 @@ class AuthSvc:
 
         Talisman(app, force_https=force_https, content_security_policy=csp)
 
-        # CSRF Protection — Flask-WTF is an optional extra (`pip install
+        # CSRF Protection: Flask-WTF is an optional extra (`pip install
         # flask-headless-auth[csrf]`), not a hard dependency, since this is
         # the only thing in the library that needs it and most apps leave
         # WTF_CSRF_ENABLED off (double-submit CSRF isn't needed when JWTs
@@ -765,7 +798,7 @@ class AuthSvc:
             before_mfa_verify, after_mfa_verify,
             on_oauth_login, before_role_assign, after_role_assign,
             send_verification_email, send_password_reset_email,
-            send_welcome_email
+            send_welcome_email, send_mfa_code
 
         Usage::
 

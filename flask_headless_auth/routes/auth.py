@@ -10,6 +10,8 @@ from flask import Blueprint, request, jsonify, make_response, Response, current_
 from flask_jwt_extended import jwt_required, get_jwt_identity, unset_jwt_cookies, get_jwt
 from flask_headless_auth.managers import AuthManager
 from flask_headless_auth.data_access import SQLAlchemyUserRepository
+from flask_headless_auth.oauth.providers import SUPPORTED_PROVIDERS, get_provider_status
+from flask_headless_auth.managers.oauth_manager import build_error_redirect
 
 # Initialize logger
 logger = logging.getLogger(__name__)
@@ -64,16 +66,22 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
         post_login_redirect_url=post_login_redirect_url
     )
 
+    def _json_body():
+        """Request JSON as a dict ({} for a missing/invalid/non-object body)."""
+        data = request.get_json(silent=True)
+        return data if isinstance(data, (dict, list)) else {}
+
     # Email/Password Registration
     @authsvc.route('/register', methods=['POST'])
     def register_authsvc():
-        user_data = request.get_json()
-        return auth_manager.register_user_authsvc(user_data)
+        return auth_manager.register_user_authsvc(_json_body())
     
     # Email/Password Login Route
     @authsvc.route('/login', methods=['POST'])
     def login_authsvc():
-        user_data = request.get_json()
+        user_data = _json_body()
+        if not isinstance(user_data, dict):
+            user_data = {}
         result = auth_manager.login_user_authsvc(user_data)
         
         if result.get('error'):
@@ -81,15 +89,43 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
         
         user = result['user']
     
-        # Optional: Check if Multi-Factor Authentication (MFA) is enabled
-        # Use .get() for safety (schema validation at startup ensures field exists)
+        # Multi-Factor Authentication: issue a one-time code, delivered by the
+        # app's send_mfa_code hook, and finish the login on /verify-mfa.
         if user.get("mfa_enabled", False):
-            return jsonify({'message': 'MFA token sent to your registered contact'}), 200
+            return auth_manager.start_mfa_challenge(user)
     
         # Generate tokens and set them as HttpOnly cookies
         # Cookie detection is centralized in TokenManager.are_cookies_allowed()
         return auth_manager.generate_token_and_set_cookies(user)
     
+    def _oauth_callback(provider_callback):
+        user, redirect_uri = provider_callback()
+        if isinstance(user, dict) and 'error' in user:
+            # Never a 500: send the browser back to the (validated) frontend
+            # with ?error=<code>, the same channel the success path uses.
+            return build_error_redirect(
+                user.get('redirect_uri') or post_login_redirect_url, user['error'])
+        return auth_manager.generate_token_and_redirect(user, redirect_uri)
+
+    # Public: which OAuth providers are usable (frontends hide the others).
+    @authsvc.route('/oauth/providers', methods=['GET'])
+    def oauth_providers_authsvc():
+        providers = get_provider_status(current_app)
+        response = make_response(jsonify({
+            'providers': providers,
+            'enabled': [name for name in SUPPORTED_PROVIDERS if providers[name]],
+        }), 200)
+        response.headers['Cache-Control'] = 'public, max-age=60'
+        return response
+
+    # Trade a one-time OAuth code (AUTHSVC_OAUTH_TOKEN_TRANSPORT='code') for
+    # tokens. Same delivery rules, CSRF treatment and rate limits as /login.
+    @authsvc.route('/oauth/exchange', methods=['POST'])
+    def oauth_exchange_authsvc():
+        data = _json_body()
+        code = data.get('code') if isinstance(data, dict) else None
+        return auth_manager.exchange_oauth_code(code)
+
     # Google SSO Login
     @authsvc.route('/login/google', methods=['GET'])
     def login_google_authsvc():
@@ -99,16 +135,10 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
     @authsvc.route('/auth/google/callback', methods=['GET'])
     def google_callback_authsvc():
         """
-        Google OAuth callback - uses dual-token delivery.
-        No cookie detection needed - always sends tokens in URL + cookies.
-        Frontend tests naturally and chooses storage strategy.
+        Google OAuth callback. Token delivery follows AUTHSVC_TOKEN_DELIVERY
+        and AUTHSVC_OAUTH_TOKEN_TRANSPORT; failures redirect with ?error=.
         """
-        user, redirect_uri = auth_manager.google_callback_authsvc()
-        if isinstance(user, dict) and 'error' in user:
-            return jsonify(user), 500
-    
-        # Generate tokens and redirect (always sends both URL + cookies)
-        return auth_manager.generate_token_and_redirect(user, redirect_uri)
+        return _oauth_callback(auth_manager.google_callback_authsvc)
     
     # Microsoft SSO Login
     @authsvc.route('/login/microsoft', methods=['GET'])
@@ -119,47 +149,33 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
     @authsvc.route('/auth/microsoft/callback', methods=['GET'])
     def microsoft_callback_authsvc():
         """
-        Microsoft OAuth callback - uses dual-token delivery.
-        No cookie detection needed - always sends tokens in URL + cookies.
-        Frontend tests naturally and chooses storage strategy.
+        Microsoft OAuth callback. Same delivery rules as the Google callback.
         """
-        user, redirect_uri = auth_manager.microsoft_callback_authsvc()
-        if isinstance(user, dict) and 'error' in user:
-            return jsonify(user), 500
-    
-        # Generate tokens and redirect (always sends both URL + cookies)
-        return auth_manager.generate_token_and_redirect(user, redirect_uri)
+        return _oauth_callback(auth_manager.microsoft_callback_authsvc)
     
     # Verify MFA Token
     @authsvc.route('/verify-mfa', methods=['POST'])
     def verify_mfa_authsvc():
-        data = request.get_json()
-        email = data.get('email')
-        token = data.get('token')
-        user = user_data_access.find_user_by_email(email)
-        if not user:
-            return jsonify({'error': 'User not found'}), 404
-    
-        # Verify MFA token
-        if auth_manager.verify_mfa_authsvc(user, token):
-            return auth_manager.generate_token_and_set_cookies(
-                user, audit_action='user.mfa_verified')
-        else:
-            return jsonify({'error': 'Invalid MFA token'}), 400
+        data = _json_body()
+        data = data if isinstance(data, dict) else {}
+        return auth_manager.complete_mfa_challenge(data.get('email'), data.get('token'))
     
     # Request Password Reset
     @authsvc.route('/request-password-reset', methods=['POST'])
     def request_password_reset_authsvc():
-        data = request.get_json()
+        data = _json_body()
+        data = data if isinstance(data, dict) else {}
         email = data.get('email')
-        redirect_url = data.get('redirect_url')  # Frontend-supplied URL (validated against allowlist)
+        # Client supplied: validated against the redirect allowlist inside
+        # request_password_reset before any hook sees it.
+        redirect_url = data.get('redirect_url')
         return auth_manager.request_password_reset_authsvc(email, redirect_url=redirect_url)
 
     # Complete Password Reset (submit token + new password)
     @authsvc.route('/reset-password/<token>', methods=['POST'])
     def reset_password_authsvc(token):
-        data = request.get_json()
-        new_password = data.get('password')
+        data = _json_body()
+        new_password = data.get('password') if isinstance(data, dict) else None
         if not new_password:
             return jsonify({'error': 'New password is required'}), 400
         return auth_manager.reset_password_authsvc(token, new_password)
@@ -184,10 +200,21 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
         try:
             identity = get_jwt_identity()  # string (email)
             user = user_data_access.find_user_by_email(identity)
+            if not user or not user.get('is_active', True):
+                # Deleted, renamed (email changed) or banned account: a still
+                # cryptographically valid refresh token must not mint new
+                # tokens (used to be a 500 for deleted users, and a silent
+                # success for banned ones when audit/session tracking is off).
+                response = make_response(jsonify({
+                    'error': 'Session is no longer valid. Please log in again.',
+                    'error_code': 'SESSION_INACTIVE',
+                }), 401)
+                unset_jwt_cookies(response)
+                return response
             return auth_manager.refresh_token_and_set_cookies(user)
         except Exception as e:
             logger.error("Error refreshing token for identity=%r: %s", identity, e, exc_info=True)
-            return jsonify({'error': 'Error refreshing token: ' + str(e)}), 500
+            return jsonify({'error': 'Error refreshing token'}), 500
     
     # Logout and Blacklist Token
     @authsvc.route('/logout', methods=['POST'])
@@ -219,7 +246,7 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
             }), 200
         except Exception as e:
             logger.error("Error in check-auth: %s", e, exc_info=True)
-            return jsonify({"error": "Error checking authentication", "details": str(e)}), 500
+            return jsonify({"error": "Error checking authentication"}), 500
     
     # Get Logged-In User Details
     @authsvc.route('/user/@me', methods=['GET'])
@@ -296,7 +323,7 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
                         if role_obj:
                             user_details['role_name'] = role_obj.name
                 except Exception:
-                    pass  # Non-critical — role_name is a convenience field
+                    pass  # Non-critical: role_name is a convenience field
 
             # Cache if enabled
             if cache_enabled and cache:
@@ -305,17 +332,15 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
             return jsonify({"user": user_details}), 200
             
         except Exception as e:
-            print(f"Error in fetching logged-in user details: {e}")
-            import traceback
-            traceback.print_exc()
-            return jsonify({"error": "Error fetching user details", "details": str(e)}), 500
+            logger.error("Error fetching logged-in user details: %s", e, exc_info=True)
+            return jsonify({"error": "Error fetching user details"}), 500
     
     # Update User Route
     @authsvc.route('/update_user', methods=['POST'])
     @jwt_required()
     def update_user():
         current_user_email = get_jwt_identity()  # string (email)
-        user_data = request.get_json()
+        user_data = _json_body()
         response = auth_manager.update_user_authsvc(current_user_email, user_data)
         if cache:
             cache.delete(f"{cache_key_prefix}{current_user_email}")
@@ -333,7 +358,7 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
         response, status = auth_manager.change_email_authsvc(
             current_user_email, new_email, password)
 
-        # On success the JWT identity (old email) is now stale — reissue
+        # On success the JWT identity (old email) is now stale, so reissue
         # tokens bound to the new email so subsequent requests authenticate.
         if status == 200:
             body = response.get_json()
@@ -357,6 +382,12 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
     @authsvc.route('/delete-account', methods=['POST'])
     @jwt_required()
     def delete_account():
+        # CSRF guard: auth cookies may be SameSite=None and OAuth-only users
+        # need no password here, so a cross-site <form> POST (which can't set
+        # Content-Type: application/json without a CORS preflight) used to be
+        # enough to delete their account. Require a JSON request.
+        if not request.is_json:
+            return jsonify({'error': 'Content-Type must be application/json'}), 415
         current_user_email = get_jwt_identity()  # string (email)
         data = request.get_json(silent=True) or {}
         password = data.get('password') or data.get('current_password')
@@ -393,7 +424,7 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
             response_data = response.get_json()
             user_email = response_data.get('user', {}).get('email')
             if user_email and cache:
-                cache.delete(f"user_{user_email}")
+                cache.delete(f"{cache_key_prefix}{user_email}")
         
         if isinstance(result, tuple):
             return result
@@ -506,7 +537,7 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
     
             # Clear user cache
             if cache:
-                cache.delete(f"user_{current_user_email}")
+                cache.delete(f"{cache_key_prefix}{current_user_email}")
     
             # Log the activity for security audit
             user_data_access.log_user_activity(user['id'], "Profile picture uploaded")
@@ -517,7 +548,7 @@ def create_auth_blueprint(user_model, blacklisted_token_model, mfa_token_model,
             }), 200
     
         except Exception as e:
-            print(f"Error uploading profile picture: {e}")
+            logger.error("Error uploading profile picture: %s", e)
             # Log the error for security monitoring
             user_data_access.log_user_activity(user.get('id') if 'user' in locals() else None,
                                              f"Profile picture upload failed: {str(e)}")

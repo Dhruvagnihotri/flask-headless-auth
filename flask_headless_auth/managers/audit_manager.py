@@ -17,7 +17,7 @@ live outside the auth library.
 import uuid
 import hashlib
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from flask import request, current_app
@@ -341,7 +341,7 @@ class AuditManager:
                 pass
             return str(uuid.uuid4())  # return a UUID anyway so the JWT is valid
 
-    def touch_session(self, jti, session_id=None):
+    def touch_session(self, jti, session_id=None, issued_at=None):
         """
         Update last_activity on token refresh.
 
@@ -385,6 +385,18 @@ class AuditManager:
         primary path - this doesn't bypass that check, it reaches it with a
         different, still-fresh last_activity reading.
 
+        issued_at: the presented refresh token's ``iat`` (epoch seconds). Covers
+        the second half of the same race: two concurrent refreshes each commit
+        their own new jti, the DB keeps the LAST COMMIT, but the browser keeps
+        the cookie from the LAST RESPONSE, and those can differ. Minutes later
+        that kept token's jti doesn't match and the 30s window has long
+        passed, which used to force a SESSION_INACTIVE logout. Every token the
+        library mints is issued at or after the session's last_activity bump,
+        so a token from the latest rotation round has ``iat >= last_activity``
+        while a genuinely stale token (from any earlier round) predates it.
+        The fallback therefore also accepts ``iat >= last_activity - grace``.
+        It still falls through to the same inactivity-cutoff check.
+
         Returns:
             True  -- session is alive, refresh should proceed.
             False -- session was idle too long (or not found), refresh
@@ -408,14 +420,17 @@ class AuditManager:
                 try:
                     fallback = self.UserSession.query.filter_by(
                         session_id=session_id, revoked=False).first()
-                    grace_seconds = int(current_app.config.get(
-                        'AUTHSVC_REFRESH_REUSE_GRACE_SECONDS', 30))
-                    if (
-                        fallback is not None
-                        and fallback.last_activity is not None
-                        and datetime.utcnow() - fallback.last_activity <= timedelta(seconds=grace_seconds)
-                    ):
-                        session = fallback
+                    grace = timedelta(seconds=int(current_app.config.get(
+                        'AUTHSVC_REFRESH_REUSE_GRACE_SECONDS', 30)))
+                    if fallback is not None and fallback.last_activity is not None:
+                        recently_rotated = datetime.utcnow() - fallback.last_activity <= grace
+                        from_latest_round = False
+                        if issued_at is not None:
+                            issued = datetime.fromtimestamp(
+                                int(issued_at), timezone.utc).replace(tzinfo=None)
+                            from_latest_round = issued >= fallback.last_activity - grace
+                        if recently_rotated or from_latest_round:
+                            session = fallback
                 except Exception:
                     pass
             if not session:
@@ -506,7 +521,7 @@ class AuditManager:
         Lightweight opportunistic revoke: mark expired / inactive sessions
         as revoked for this user.  Called on login and session list fetch.
 
-        This does NOT delete rows or enforce caps — those are heavy
+        This does NOT delete rows or enforce caps; those are heavy
         operations that belong in cleanup_expired_sessions() called from
         a scheduler (like Supabase's pg_cron).
 
@@ -573,14 +588,22 @@ class AuditManager:
             q = q.filter_by(is_active=True, revoked=False)
         return q.order_by(self.UserSession.last_activity.desc()).all()
 
-    def revoke_all_user_sessions(self, user_id, except_jti=None):
-        """Logout from all devices.  Returns count revoked."""
+    def revoke_all_user_sessions(self, user_id, except_jti=None, except_session_id=None,
+                                 reason='user_logout_all'):
+        """Logout from all devices.  Returns count revoked.
+
+        except_session_id: keep this session alive. Prefer it over except_jti
+        when calling with an ACCESS token's claims: session rows store the
+        REFRESH token's jti, so an access-token jti never matches anything.
+        """
         try:
             q = self.UserSession.query.filter_by(
                 user_id=user_id, is_active=True, revoked=False
             )
             if except_jti:
                 q = q.filter(self.UserSession.jti != except_jti)
+            if except_session_id:
+                q = q.filter(self.UserSession.session_id != except_session_id)
 
             sessions = q.all()
             now = datetime.utcnow()
@@ -588,7 +611,7 @@ class AuditManager:
                 s.is_active = False
                 s.revoked = True
                 s.revoked_at = now
-                s.revoke_reason = 'user_logout_all'
+                s.revoke_reason = reason
             self.db.session.commit()
             return len(sessions)
         except Exception as exc:

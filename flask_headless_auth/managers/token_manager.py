@@ -16,14 +16,30 @@ from flask_jwt_extended import (
     set_refresh_cookies, unset_jwt_cookies, verify_jwt_in_request, decode_token
 )
 from flask import jsonify, make_response, request, current_app
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from datetime import datetime
 import time
 import logging
 from flask_headless_auth.interfaces import UserDataAccess
 from flask_headless_auth.utils.request import is_browser_request as _is_browser_request
+from flask_headless_auth.utils.redirect import append_query_params, set_fragment_params
 
 logger = logging.getLogger(__name__)
+
+#: Query/fragment keys that carry credentials; stripped from redirect URLs
+#: before the library appends its own values.
+URL_CREDENTIAL_KEYS = ('access_token', 'refresh_token', 'oauth_code', 'error')
+
+OAUTH_TOKEN_TRANSPORTS = ('query', 'fragment', 'code')
+
+
+def get_oauth_token_transport(config):
+    """Validated AUTHSVC_OAUTH_TOKEN_TRANSPORT ('query' when unset)."""
+    value = (config.get('AUTHSVC_OAUTH_TOKEN_TRANSPORT') or 'query')
+    value = str(value).strip().lower()
+    if value not in OAUTH_TOKEN_TRANSPORTS:
+        raise ValueError(
+            f"AUTHSVC_OAUTH_TOKEN_TRANSPORT must be one of {OAUTH_TOKEN_TRANSPORTS}, got {value!r}")
+    return value
 
 
 def _get_audit_manager():
@@ -48,9 +64,17 @@ def _get_hooks_manager():
     return None
 
 
+def _rollback_quietly(owner):
+    """Roll back ``owner.db.session`` so a failed write can't poison later ones."""
+    try:
+        owner.db.session.rollback()
+    except Exception:
+        pass
+
+
 class TokenManager:
     # Shared with core.py's check_if_token_blacklisted (the JWT
-    # token_in_blocklist_loader) — both MUST use this exact key format.
+    # token_in_blocklist_loader); both MUST use this exact key format.
     BLACKLIST_CACHE_KEY = 'jwt_blacklist:{jti}'
 
     def __init__(self, user_data_access: UserDataAccess = None, cache=None):
@@ -168,6 +192,7 @@ class TokenManager:
                         audit_mgr.db.session.commit()
                         logger.debug(f'Updated session JTI from {old_jti} to {real_jti}')
             except Exception as exc:
+                _rollback_quietly(audit_mgr)
                 logger.warning(f'Failed to update session JTI: {exc}')
 
         # ------- Audit log (automatic) -------
@@ -291,13 +316,27 @@ class TokenManager:
         audit_mgr = _get_audit_manager()
         old_session_id = None
         old_jti = None
+        try:
+            old_claims = get_jwt()
+        except Exception:
+            old_claims = {}
+
+        # --- before_token_refresh hook (blocking) ---
+        hooks = _get_hooks_manager()
+        if hooks and hooks.has_hooks('before_token_refresh'):
+            try:
+                hooks.fire('before_token_refresh', user, old_claims)
+            except ValueError as exc:
+                return make_response(jsonify({'error': str(exc)}), 401)
+
         if audit_mgr:
             try:
-                claims = get_jwt()
+                claims = old_claims
                 old_jti = claims.get('jti')
                 old_session_id = claims.get('session_id')
                 if old_jti:
-                    session_alive = audit_mgr.touch_session(old_jti, session_id=old_session_id)
+                    session_alive = audit_mgr.touch_session(
+                        old_jti, session_id=old_session_id, issued_at=claims.get('iat'))
                     if not session_alive:
                         # Session expired due to inactivity -- force re-login
                         response = make_response(jsonify({
@@ -331,7 +370,14 @@ class TokenManager:
                         audit_mgr.db.session.commit()
                         logger.debug(f'Updated session {old_session_id} JTI from {old_jti} to {new_jti}')
             except Exception as exc:
+                _rollback_quietly(audit_mgr)
                 logger.warning(f'Failed to update session JTI on refresh: {exc}')
+
+        if hooks and hooks.has_hooks('after_token_refresh'):
+            try:
+                hooks.fire('after_token_refresh', user, decode_token(tokens['access_token']))
+            except Exception as exc:
+                logger.warning(f'after_token_refresh hook failed (non-fatal): {exc}')
         
         is_browser = self.is_browser_request()
 
@@ -377,50 +423,104 @@ class TokenManager:
         return response
 
     def generate_token_and_redirect(self, user, redirect_uri):
-        """OAuth callback token delivery."""
+        """
+        OAuth callback token delivery.
+
+        ``AUTHSVC_TOKEN_DELIVERY`` decides WHETHER tokens travel in the URL
+        (never for cookies_only browser requests, which only get cookies);
+        ``AUTHSVC_OAUTH_TOKEN_TRANSPORT`` decides HOW:
+
+        * ``'query'``    ``?access_token=...&refresh_token=...`` (legacy default)
+        * ``'fragment'`` ``#access_token=...&refresh_token=...``
+        * ``'code'``     ``?oauth_code=<one-time code>``; tokens are only ever
+                         issued by ``POST /oauth/exchange``
+
+        The redirect URL's own path and query (e.g. a frontend ``oauth_nonce``)
+        are preserved verbatim. Errors are always ``?error=<code>``.
+        """
+        original_uri = redirect_uri
         try:
-            tokens = self.generate_token_authsvc(
-                user, audit_action='user.oauth_login')
             is_browser = self.is_browser_request()
             delivery_mode = current_app.config.get('AUTHSVC_TOKEN_DELIVERY', 'cookies_only')
-
-            if delivery_mode == 'cookies_only':
-                response = make_response('', 302)
-                response.headers['Location'] = redirect_uri
-                if is_browser:
-                    set_access_cookies(response, tokens['access_token'])
-                    set_refresh_cookies(response, tokens['refresh_token'])
-                else:
-                    redirect_uri = self._append_tokens_to_url(redirect_uri, tokens)
-                    response.headers['Location'] = redirect_uri
-
-            elif delivery_mode == 'body_only':
-                redirect_uri = self._append_tokens_to_url(redirect_uri, tokens)
-                response = make_response('', 302)
-                response.headers['Location'] = redirect_uri
-
-            elif delivery_mode == 'dual':
-                redirect_uri = self._append_tokens_to_url(redirect_uri, tokens)
-                response = make_response('', 302)
-                response.headers['Location'] = redirect_uri
-                if is_browser:
-                    set_access_cookies(response, tokens['access_token'])
-                    set_refresh_cookies(response, tokens['refresh_token'])
-
+            if delivery_mode not in ('cookies_only', 'body_only', 'dual'):
+                logger.error(f"Invalid AUTHSVC_TOKEN_DELIVERY mode: {delivery_mode}. Using cookies only")
+                url_delivery = False
+                set_cookies = is_browser
             else:
-                response = make_response('', 302)
-                response.headers['Location'] = redirect_uri
-                if is_browser:
-                    set_access_cookies(response, tokens['access_token'])
-                    set_refresh_cookies(response, tokens['refresh_token'])
+                url_delivery = (delivery_mode in ('body_only', 'dual')
+                                or (delivery_mode == 'cookies_only' and not is_browser))
+                set_cookies = is_browser and delivery_mode in ('cookies_only', 'dual')
 
+            transport = get_oauth_token_transport(current_app.config)
+
+            if url_delivery and transport == 'code':
+                # No JWTs (and no session) are created here: the exchange
+                # endpoint mints them exactly like a normal login, so the
+                # cookies (if any) are set on the exchange response.
+                from flask_headless_auth.managers.oauth_code import issue_oauth_code
+                location = append_query_params(
+                    original_uri, {'oauth_code': issue_oauth_code(user['id'])},
+                    drop_keys=URL_CREDENTIAL_KEYS)
+                response = make_response('', 302)
+                response.headers['Location'] = location
+                return response
+
+            tokens = self.generate_token_authsvc(user, audit_action='user.oauth_login')
+            location = original_uri
+            if url_delivery:
+                token_params = {'access_token': tokens['access_token'],
+                                'refresh_token': tokens['refresh_token']}
+                if transport == 'fragment':
+                    location = set_fragment_params(
+                        original_uri, token_params, drop_query_keys=URL_CREDENTIAL_KEYS)
+                else:
+                    location = append_query_params(
+                        original_uri, token_params, drop_keys=URL_CREDENTIAL_KEYS)
+
+            response = make_response('', 302)
+            response.headers['Location'] = location
+            if set_cookies:
+                set_access_cookies(response, tokens['access_token'])
+                set_refresh_cookies(response, tokens['refresh_token'])
             return response
 
         except Exception as e:
-            logger.error(f"Error in generate_token_and_redirect: {e}")
+            logger.error(f"Error in generate_token_and_redirect: {e.__class__.__name__}: {e}")
             error_response = make_response('', 302)
-            error_response.headers['Location'] = f"{redirect_uri}?error=token_generation_failed"
+            # Built from the ORIGINAL redirect URL (never a token-bearing one)
+            # and appended properly even if it already has a query string.
+            error_response.headers['Location'] = append_query_params(
+                original_uri, {'error': 'token_generation_failed'}, drop_keys=URL_CREDENTIAL_KEYS)
             return error_response
+
+    def exchange_oauth_code(self, code):
+        """
+        ``POST /oauth/exchange``: trade a one-time OAuth code for tokens.
+
+        Burns the code atomically (a second or concurrent exchange fails), then
+        issues tokens exactly like a normal login with the same audit action as
+        an OAuth login (``user.oauth_login``) and the same delivery rules as
+        ``/login`` (cookies for browsers in cookies_only/dual, tokens in the
+        JSON body for body_only/dual and for non-browser clients).
+        """
+        from flask_headless_auth.managers.oauth_code import redeem_oauth_code
+
+        invalid = (jsonify({'error': 'invalid_or_expired_code'}), 400)
+        if not self.user_data_access:
+            return jsonify({'error': 'TokenManager requires user_data_access for this operation'}), 500
+
+        user_id = redeem_oauth_code(code, self.user_data_access, cache=self.cache)
+        if user_id is None:
+            return invalid
+        user = self.user_data_access.get_user_by_id(user_id)
+        if not user:
+            return invalid
+        if not user.get('is_active', True):
+            return jsonify({
+                'error': 'account_deactivated',
+                'error_code': 'ACCOUNT_DEACTIVATED',
+            }), 403
+        return self.generate_token_and_set_cookies(user, audit_action='user.oauth_login')
 
     # ------------------------------------------------------------------
     # Token blacklisting + session revocation
@@ -444,6 +544,12 @@ class TokenManager:
             if not self.user_data_access:
                 return jsonify({'error': 'TokenManager requires user_data_access for this operation'}), 500
 
+            hooks = _get_hooks_manager()
+            if hooks and hooks.has_hooks('before_logout'):
+                # Non-blocking by design (HooksManager swallows errors):
+                # a hook can't veto a logout.
+                hooks.fire('before_logout', user_id, claims)
+
             if self.user_data_access.is_token_blacklisted(jti):
                 return jsonify({'msg': 'Token is already blacklisted.'}), 200
 
@@ -452,13 +558,13 @@ class TokenManager:
             # Mirror into cache (Redis, if the app configured one) so the
             # per-request hot-path check in core.py's token_in_blocklist_loader
             # never has to hit the DB for the common case. TTL matches the
-            # token's own remaining lifetime — the entry disappears exactly
+            # token's own remaining lifetime, so the entry disappears exactly
             # when it would have stopped mattering anyway, no cleanup job
             # needed (unlike the MySQL table below, which has none).
             if self.cache is not None:
                 exp = claims.get('exp')
                 if exp:
-                    # time.time(), NOT datetime.utcnow().timestamp() — the
+                    # time.time(), NOT datetime.utcnow().timestamp(); the
                     # latter treats the naive UTC datetime as local time on
                     # .timestamp(), silently shifting the result by the
                     # server's UTC offset (confirmed: gave a ~1s TTL instead
@@ -470,7 +576,7 @@ class TokenManager:
                         self.cache.set(self.BLACKLIST_CACHE_KEY.format(jti=jti), True, timeout=ttl)
                     except Exception as cache_error:
                         # Cache is a fast-path optimization, not the source
-                        # of truth when it's down — the MySQL write above
+                        # of truth when it's down; the MySQL write above
                         # already succeeded, so a cache failure here must
                         # not fail the logout itself.
                         logger.warning(f"Failed to cache blacklist entry for jti {jti}: {cache_error}")
@@ -485,11 +591,16 @@ class TokenManager:
                     session_id=session_id,
                 )
 
+            if hooks and hooks.has_hooks('after_logout'):
+                hooks.fire('after_logout', user_id)
+
             return jsonify({'msg': 'Token successfully blacklisted.'}), 200
 
         except Exception as e:
+            if self.user_data_access:
+                _rollback_quietly(self.user_data_access)
             logger.error(f"Error blacklisting token: {e}")
-            return jsonify({'error': 'Error blacklisting token', 'details': str(e)}), 500
+            return jsonify({'error': 'Error blacklisting token'}), 500
 
     def verify_mfa_authsvc(self, user, token):
         if not self.user_data_access:
@@ -501,16 +612,8 @@ class TokenManager:
     # ------------------------------------------------------------------
 
     def _append_tokens_to_url(self, redirect_uri, tokens):
-        try:
-            parsed_url = urlparse(redirect_uri)
-            query_params = parse_qs(parsed_url.query)
-            query_params['access_token'] = [tokens['access_token']]
-            query_params['refresh_token'] = [tokens['refresh_token']]
-            new_query = urlencode(query_params, doseq=True)
-            return urlunparse((
-                parsed_url.scheme, parsed_url.netloc, parsed_url.path,
-                parsed_url.params, new_query, parsed_url.fragment
-            ))
-        except Exception as e:
-            logger.error(f"Error appending tokens to URL: {e}")
-            return redirect_uri
+        """Legacy helper ('query' transport). Kept for API compatibility."""
+        return append_query_params(
+            redirect_uri,
+            {'access_token': tokens['access_token'], 'refresh_token': tokens['refresh_token']},
+            drop_keys=URL_CREDENTIAL_KEYS)

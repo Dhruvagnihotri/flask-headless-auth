@@ -53,18 +53,18 @@ if __name__ == '__main__':
 
 **What you just got:**
 ```
-✅ POST /api/auth/signup              Register users
+✅ POST /api/auth/register            Register users
 ✅ POST /api/auth/login               Email/password login
 ✅ POST /api/auth/logout              Secure logout + blacklist
 ✅ GET  /api/auth/user/@me            Get current user
 ✅ POST /api/auth/token/refresh       Auto token refresh
 ✅ GET  /api/auth/login/google        Google OAuth
 ✅ GET  /api/auth/login/microsoft     Microsoft OAuth
-✅ POST /api/auth/password/update     Change password
+✅ GET  /api/auth/oauth/providers     Which OAuth providers are configured
+✅ POST /api/auth/update_user         Update profile / change password
 ✅ POST /api/auth/request-password-reset  Password reset flow
 ✅ GET  /api/auth/confirm/<token>     Email verification
-✅ POST /api/auth/mfa/enable          2FA setup
-✅ POST /api/auth/mfa/verify          2FA verification
+✅ POST /api/auth/verify-mfa          2FA verification
 ... and 10+ more routes!
 ```
 
@@ -155,7 +155,7 @@ npm install @headlesskits/react-headless-auth
 pip install flask-headless-auth
 ```
 
-Email delivery is handled by your app via hooks — use any provider (SendGrid, SES, Resend, Postmark, etc.).
+Email delivery is handled by your app via hooks, so use any provider (SendGrid, SES, Resend, Postmark, etc.).
 
 ---
 
@@ -341,8 +341,16 @@ class Config:
     RATELIMIT_ENABLED = True
     RATELIMIT_STORAGE_URL = os.getenv('REDIS_URL')
     
-    # Frontend redirect (for OAuth)
+    # Frontend redirect (for OAuth). Its origin is implicitly allowed as a
+    # redirect target.
     POST_LOGIN_REDIRECT_URL = 'https://yourapp.com/dashboard'
+
+    # Extra origins that redirect_url / redirect_uri may point at (both keys
+    # are honoured and merged; only scheme://host:port is compared)
+    AUTHSVC_ALLOWED_REDIRECT_ORIGINS = ['https://yourapp.com', 'https://www.yourapp.com']
+
+    # How OAuth puts tokens in the redirect URL (see "OAuth token transport")
+    AUTHSVC_OAUTH_TOKEN_TRANSPORT = 'code'   # 'query' (legacy default) | 'fragment' | 'code'
 ```
 
 ---
@@ -353,9 +361,9 @@ Once initialized, your app automatically gets these endpoints:
 
 ### 🔐 Authentication
 ```
-POST   /api/auth/signup              Register new user
+POST   /api/auth/register            Register new user (auto-login)
 POST   /api/auth/login               Login with email/password
-POST   /api/auth/logout              Logout (blacklist token)
+POST   /api/auth/logout              Logout (blacklist token, revoke session)
 GET    /api/auth/check-auth          Check if authenticated
 POST   /api/auth/token/refresh       Refresh access token
 ```
@@ -363,33 +371,118 @@ POST   /api/auth/token/refresh       Refresh access token
 ### 👤 User Management
 ```
 GET    /api/auth/user/@me            Get current user
-PUT    /api/auth/user/@me            Update user profile
-POST   /api/auth/password/update     Change password
+POST   /api/auth/update_user         Update profile fields / change password
+POST   /api/auth/change-email        Change email (password + re-verification)
+POST   /api/auth/delete-account      Delete own account (JSON body required)
 POST   /api/auth/upload-profile-picture  Upload avatar
 ```
 
 ### 🔗 OAuth
 ```
-GET    /api/auth/login/google        Initiate Google OAuth
-GET    /api/auth/callback/google     Google OAuth callback
-GET    /api/auth/login/microsoft     Initiate Microsoft OAuth
-GET    /api/auth/callback/microsoft  Microsoft callback
+GET    /api/auth/oauth/providers         {"providers": {"google": bool, "microsoft": bool}, "enabled": [...]}
+GET    /api/auth/login/google            Initiate Google OAuth (?redirect_uri=...)
+GET    /api/auth/auth/google/callback    Google OAuth callback
+GET    /api/auth/login/microsoft         Initiate Microsoft OAuth
+GET    /api/auth/auth/microsoft/callback Microsoft callback
+POST   /api/auth/oauth/exchange          {"code": "..."} -> tokens ('code' transport)
 ```
 
 ### 📧 Email & Verification
 ```
-GET    /api/auth/confirm/<token>     Confirm email address
-POST   /api/auth/resend-verification Resend verification email
-POST   /api/auth/request-password-reset  Request password reset
-POST   /api/auth/reset-password/<token>  Reset password
+GET    /api/auth/confirm/<token>             Confirm email address
+POST   /api/auth/resend-verification-email   Resend verification email
+POST   /api/auth/request-password-reset      Request password reset ({"email", "redirect_url"})
+POST   /api/auth/reset-password/<token>      Reset password (single use, 1 hour)
 ```
 
 ### 🔒 MFA (Multi-Factor Auth)
 ```
-POST   /api/auth/mfa/enable          Enable MFA for user
-POST   /api/auth/mfa/verify          Verify MFA token
-POST   /api/auth/mfa/disable         Disable MFA
+POST   /api/auth/login               For mfa_enabled users: sends a one-time code via
+                                     your send_mfa_code hook, returns {"mfa_required": true}
+POST   /api/auth/verify-mfa          {"email", "token"} -> tokens (5 guesses per code)
 ```
+
+---
+
+## 🔁 OAuth token transport (new in 0.3.0)
+
+When `AUTHSVC_TOKEN_DELIVERY` puts OAuth tokens in the post-login redirect URL
+(`body_only`, `dual`, or `cookies_only` for non-browser clients),
+`AUTHSVC_OAUTH_TOKEN_TRANSPORT` decides how they travel. In `cookies_only`
+browser mode nothing goes in the URL, as before.
+
+| Value | Redirect looks like | Notes |
+|---|---|---|
+| `'query'` (default in 0.3.x, deprecated) | `...?oauth_nonce=x&access_token=...&refresh_token=...` | Tokens leak into browser history, server and proxy logs, `Referer`. A one-time warning is logged at startup. |
+| `'fragment'` | `...?oauth_nonce=x#access_token=...&refresh_token=...` | Fragments are never sent to servers. Any existing fragment is replaced. |
+| `'code'` (recommended) | `...?oauth_nonce=x&oauth_code=<one-time code>` | No token ever appears in a URL. The frontend calls `POST {prefix}/oauth/exchange`. |
+
+The redirect URL's own path and query (for example the frontend's
+`oauth_nonce`) are kept verbatim. Errors always arrive as `?error=<code>`:
+`oauth_provider_not_configured`, `oauth_state_invalid`, `oauth_cancelled`,
+`oauth_failed`, `oauth_email_unverified`, `oauth_account_deactivated`, or
+`token_generation_failed`. Callbacks never answer 500.
+
+`'code'` details: the code is an itsdangerous signature over the user id and a
+random jti (dedicated salt, `SECRET_KEY`), valid for `AUTHSVC_OAUTH_CODE_TTL`
+seconds (default 60) and single use. The jti is burned in the token blacklist
+table (UNIQUE `jti`, so a second or concurrent exchange fails across workers)
+and, if a cache is configured, with an atomic `cache.add`. No JWT is stored
+server side. `/oauth/exchange` issues tokens exactly like `/login` (session,
+`user.oauth_login` audit event, cookies for browsers in `cookies_only`/`dual`,
+tokens in the JSON body for `body_only`/`dual`) and answers
+`400 {"error": "invalid_or_expired_code"}` otherwise. In `'code'` mode with
+`dual` delivery the cookies are set by the exchange response, so call it with
+`credentials: 'include'`.
+
+**Migration:** 1) upgrade the frontend to `@headlesskits/react-headless-auth`
+1.3.0 (it understands all three transports); 2) set
+`AUTHSVC_OAUTH_TOKEN_TRANSPORT = 'code'` (recommended) or `'fragment'`.
+Doing step 2 before step 1 breaks OAuth login for 1.2.x frontends.
+
+## 🧭 Redirect allowlist (open-redirect protection)
+
+Every client-supplied redirect is validated by
+`flask_headless_auth.validate_redirect_url()` before use: `redirect_url` on
+`/request-password-reset` (a rejected value reaches the
+`send_password_reset_email` hook as `None`, so the hook falls back to its own
+default) and `redirect_uri` on `/login/<provider>` (a rejected value falls back
+to `POST_LOGIN_REDIRECT_URL`). Allowed origins are the union of
+`AUTHSVC_ALLOWED_REDIRECT_URLS`, `AUTHSVC_ALLOWED_REDIRECT_ORIGINS`, and the
+origins of `POST_LOGIN_REDIRECT_URL` / `AuthSvc(post_login_redirect_url=...)`
+/ `FRONTEND_URL`. Only `scheme://host:port` is compared; `'*'` is not a
+wildcard. Rejections are logged with the origin only.
+
+## ⬆️ Upgrading from 0.2.x to 0.3.0
+
+Everything is backward compatible for apps using the documented API, with
+these deliberate security behaviour changes:
+
+- OAuth `redirect_uri` is always validated (0.2.x accepted anything when
+  `AUTHSVC_ALLOWED_REDIRECT_ORIGINS` was unset).
+- `/update_user` only writes profile fields (`first_name`, `last_name`,
+  `phone_number`, `date_of_birth`, `profile_picture_url`, `profile_picture`,
+  `bio`, `occupation`, `address`, `city`, `state`, `country`, `zip_code`).
+  Override with `AUTHSVC_USER_UPDATABLE_FIELDS = [...]`. `role_id`,
+  `is_verified`, `provider`, `email` and the like can never be written there;
+  a changed `email` returns `400 USE_CHANGE_EMAIL` (use `/change-email`).
+- `/register` only persists `email`, `password` and the same profile fields
+  from the request body (a `before_signup` hook still sees the whole body and
+  may set any field).
+- Email format is validated on register, profile update and change-email.
+- Password reset tokens are consumed atomically and a reset revokes all of
+  the user's sessions; a password change revokes the user's other sessions.
+- Refresh is refused for deleted or deactivated users; deactivated users
+  cannot log in with OAuth either.
+- Admin checks (admin, RBAC and audit routes) read the user's current role and
+  active flag from the database, so demotions and bans apply immediately.
+  `/api/audit/activity-logs/resource/...` is admin only.
+- Microsoft work/school accounts are only matched by email when the tenant
+  proves domain ownership (`xms_edov` optional claim); personal Microsoft
+  accounts work as before. Opt out with `AUTHSVC_MICROSOFT_TRUST_UNVERIFIED_EMAIL = True`.
+- `RATELIMIT_DEFAULT` is now actually honoured (the limiter used to hard-code
+  50000/day, 5000/hour and ignore it).
+- `requests` is now a declared dependency.
 
 ---
 
@@ -804,16 +897,16 @@ MIT © Dhruv Agnihotri
 ## 🎉 Success Stories
 
 > *"Saved me 2 weeks of development time. Just imported AuthSvc and everything worked out of the box."*  
-> — Indie Hacker
+> (Indie Hacker)
 
 > *"Finally, auth that doesn't cost $300/month. We're a bootstrap startup and this saved our budget."*  
-> — Startup Founder  
+> (Startup Founder)  
 
 > *"Switched from Auth0, never looked back. Better control, zero cost, and the custom user models feature is exactly what we needed."*  
-> — Senior Backend Engineer
+> (Senior Backend Engineer)
 
 > *"Used this for a healthcare app. Self-hosted meant we could meet HIPAA compliance without vendor risk. Security features are solid."*  
-> — Healthcare Startup CTO
+> (Healthcare Startup CTO)
 
 **Have a story?** Share it with us! We'd love to hear how you're using flask-headless-auth.
 
@@ -925,7 +1018,7 @@ Database query (SQLAlchemy): ~5-10ms
 
 <div align="center">
 
-### ⭐ Star us on GitHub — it helps others discover the project!
+### ⭐ Star us on GitHub, it helps others discover the project!
 
 [![Star on GitHub](https://img.shields.io/github/stars/Dhruvagnihotri/flask-headless-auth?style=social)](https://github.com/Dhruvagnihotri/flask-headless-auth)
 

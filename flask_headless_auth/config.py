@@ -39,6 +39,18 @@ DEFAULT_CONFIG = {
     # Token Delivery Configuration
     # Options: 'cookies_only' (most secure), 'body_only' (APIs), 'dual' (flexible)
     'AUTHSVC_TOKEN_DELIVERY': 'cookies_only',  # Industry standard: secure by default
+
+    # How OAuth callbacks put tokens in the frontend redirect URL when the
+    # delivery mode puts them in the URL at all (never for cookies_only
+    # browser logins). 'query' is the legacy default (deprecated: tokens land
+    # in browser history and server logs); 'fragment' uses #access_token=...;
+    # 'code' sends ?oauth_code=<one-time code> for POST /oauth/exchange.
+    'AUTHSVC_OAUTH_TOKEN_TRANSPORT': 'query',
+    'AUTHSVC_OAUTH_CODE_TTL': 60,                    # seconds a one-time OAuth code stays valid
+
+    # MFA one-time codes (delivered by the app's send_mfa_code hook)
+    'AUTHSVC_MFA_CODE_TTL': 300,                     # seconds
+    'AUTHSVC_MFA_MAX_ATTEMPTS': 5,                   # wrong guesses before every outstanding code is destroyed
     
     # JWT settings
     # Where backend ACCEPTS tokens FROM (not where it sends them)

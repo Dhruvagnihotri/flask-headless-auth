@@ -160,6 +160,68 @@ class PermissionChecker:
             pass
 
 
+def _current_user_role(claims):
+    """``(is_active, role_id)`` for the token's user, read from the database.
+
+    Falls back to ``(True, claims['role'])`` when no user model is available.
+    """
+    claims = claims or {}
+    authsvc = current_app.extensions.get('authsvc')
+    user_model = getattr(authsvc, 'user_model', None)
+    user_id = claims.get('id')
+    if user_model is None or user_id is None:
+        return True, claims.get('role')
+    try:
+        user = user_model.query.get(user_id)
+    except Exception:
+        return False, None
+    if user is None or not getattr(user, 'is_active', True):
+        return False, None
+    return True, getattr(user, 'role_id', None)
+
+
+def claims_user_is_active(claims):
+    """True unless the token's user (``id`` claim) is gone or deactivated."""
+    return _current_user_role(claims)[0]
+
+
+def current_role_id(claims):
+    """The token user's CURRENT role_id (None if inactive/deleted)."""
+    active, role_id = _current_user_role(claims)
+    return role_id if active else None
+
+
+def is_admin_claims(claims):
+    """
+    True if the JWT's user is CURRENTLY an admin.
+
+    Reads the user's current role and active flag from the database instead
+    of trusting the ``role``/``role_name`` claims baked into the token, so a
+    demoted admin loses admin access immediately rather than when the access
+    token expires, and a banned or deleted admin's unexpired token stops
+    working. Falls back to the ``role_name`` claim only when RBAC models
+    aren't available.
+    """
+    if not claims:
+        return False
+    admin_role = current_app.config.get('AUTHSVC_RBAC_ADMIN_ROLE', 'admin')
+    active, role_id = _current_user_role(claims)
+    if not active:
+        return False
+
+    authsvc = current_app.extensions.get('authsvc')
+    role_model = getattr(authsvc, 'role_model', None)
+    if role_model is not None and current_app.config.get('AUTHSVC_ENABLE_RBAC', True):
+        if role_id is None:
+            return False
+        try:
+            role = role_model.query.get(role_id)
+        except Exception:
+            return False
+        return bool(role and role.name == admin_role)
+    return bool(claims.get('role_name')) and claims.get('role_name') == admin_role
+
+
 # Singleton checker instance (lazy initialization)
 _checker = None
 
@@ -408,6 +470,15 @@ class RBACManager:
         if self._db_session:
             return self._db_session
         return extensions.db or extensions.get_db()
+
+    def _commit(self):
+        """Commit; on any failure roll back (never leave the session
+        poisoned for the rest of the request) and re-raise."""
+        try:
+            self.db.session.commit()
+        except Exception:
+            self.db.session.rollback()
+            raise
     
     # ------- ROLE CRUD -------
     
@@ -473,7 +544,7 @@ class RBACManager:
         
         self.db.session.add(role)
         try:
-            self.db.session.commit()
+            self._commit()
         except IntegrityError:
             # Same check-then-create race as user signup (see oauth_manager.py/
             # user_manager.py's fix, 2026-09-24) - a concurrent duplicate
@@ -515,7 +586,7 @@ class RBACManager:
         if 'description' in data:
             role.description = data['description']
         
-        self.db.session.commit()
+        self._commit()
         self.checker.invalidate_cache(role_id)
         
         logger.info(f"Updated role '{role.name}'")
@@ -554,7 +625,7 @@ class RBACManager:
         # Clear permissions association
         role.permissions = []
         self.db.session.delete(role)
-        self.db.session.commit()
+        self._commit()
         self.checker.invalidate_cache(role_id)
         
         logger.info(f"Deleted role '{role.name}'")
@@ -651,7 +722,7 @@ class RBACManager:
         
         self.db.session.add(permission)
         try:
-            self.db.session.commit()
+            self._commit()
         except IntegrityError:
             # Same reasoning as create_role's fix above.
             self.db.session.rollback()
@@ -682,7 +753,7 @@ class RBACManager:
         if 'category' in data:
             perm.category = data['category']
         
-        self.db.session.commit()
+        self._commit()
         
         # Invalidate all role caches since this permission may be in multiple roles
         # (Safe but broad invalidation)
@@ -714,7 +785,7 @@ class RBACManager:
         # Clear role associations
         perm.roles = []
         self.db.session.delete(perm)
-        self.db.session.commit()
+        self._commit()
         
         logger.info(f"Deleted permission '{perm.name}'")
     
@@ -773,7 +844,7 @@ class RBACManager:
         for perm in new_permissions:
             role.permissions.append(perm)
         
-        self.db.session.commit()
+        self._commit()
         self.checker.invalidate_cache(role_id)
         
         return role
@@ -794,7 +865,7 @@ class RBACManager:
             p for p in role.permissions if p.id not in set(permission_ids)
         ]
         
-        self.db.session.commit()
+        self._commit()
         self.checker.invalidate_cache(role_id)
         
         return role
@@ -816,7 +887,7 @@ class RBACManager:
         ).all()
         
         role.permissions = permissions
-        self.db.session.commit()
+        self._commit()
         self.checker.invalidate_cache(role_id)
         
         return role
@@ -840,7 +911,7 @@ class RBACManager:
             raise ValueError("Role not found")
         
         user.role_id = role_id
-        self.db.session.commit()
+        self._commit()
         
         logger.info(f"Assigned role '{role.name}' to user {user_id}")
         return user
@@ -858,7 +929,7 @@ class RBACManager:
         
         old_role_id = user.role_id
         user.role_id = None
-        self.db.session.commit()
+        self._commit()
         
         logger.info(f"Revoked role from user {user_id}")
         return user

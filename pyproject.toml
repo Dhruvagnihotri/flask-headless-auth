@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flask-headless-auth"
-version = "0.2.13"
+dynamic = ["version"]
 description = "🔐 Production-ready Flask auth in one line. 20+ routes (JWT, OAuth, MFA, RBAC) instantly. Works with React/Next.js/Vue. Self-hosted, secure by default. Free Auth0/Clerk alternative ($3,600/year saved). Perfect for SPAs."
 readme = "README.md"
 authors = [
@@ -89,16 +89,20 @@ dependencies = [
     "Flask-CORS>=4.0.0",
     "Flask-Talisman>=1.0.0",
     "Authlib>=1.2.0",
-    "PyJWT[crypto]>=2.8.0",  # [crypto] pulls in `cryptography` for RS256 verification (PyJWKClient) —
+    "PyJWT[crypto]>=2.8.0",  # [crypto] pulls in `cryptography` for RS256 verification (PyJWKClient);
                               # currently also present transitively via Authlib, but that's not a
                               # guarantee worth relying on for a security-critical signature check.
     "Werkzeug>=2.0.0",
     "itsdangerous>=2.1.0",
+    # oauth_manager.py talks to the Google/Microsoft token and userinfo
+    # endpoints with requests directly (and Authlib's Flask client imports it
+    # at import time), so it is a real runtime dependency, not an optional one.
+    "requests>=2.25.0",
 ]
 
 [project.optional-dependencies]
 # Only needed if WTF_CSRF_ENABLED is turned on (core.py's _init_security
-# lazily imports flask_wtf.csrf only inside that branch) — off by default,
+# lazily imports flask_wtf.csrf only inside that branch). It is off by default,
 # so most apps never need this installed at all:
 # pip install flask-headless-auth[csrf]
 csrf = [
@@ -116,6 +120,12 @@ Homepage = "https://github.com/Dhruvagnihotri/flask-headless-auth"
 Repository = "https://github.com/Dhruvagnihotri/flask-headless-auth"
 Issues = "https://github.com/Dhruvagnihotri/flask-headless-auth/issues"
 Documentation = "https://github.com/Dhruvagnihotri/flask-headless-auth#readme"
+
+# Single source of truth for the version: flask_headless_auth/__version__.py.
+# setuptools reads the literal statically (no import), so this is safe even
+# before the package's dependencies are installed.
+[tool.setuptools.dynamic]
+version = { attr = "flask_headless_auth.__version__.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]

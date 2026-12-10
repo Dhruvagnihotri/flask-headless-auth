@@ -15,6 +15,7 @@ from flask_headless_auth.managers.rbac_manager import (
     RBACManager,
     role_required_authsvc,
     permission_required,
+    current_role_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def resolve_role(data, rbac_manager):
         (None, (error_dict, status_code)) on failure
 
     Industry pattern: Clerk, Auth0, and Supabase all accept role names.
-    IDs are internal — frontends should never need them.
+    IDs are internal, so frontends should never need them.
     """
     role_id = data.get('role_id')
     role_name = data.get('role')
@@ -92,7 +93,10 @@ def _is_admin(claims, rbac_manager):
     2. User's role has the 'rbac.admin' permission (or configured permission)
     3. User's role has specific management permission for the operation
     """
-    role_id = claims.get('role')
+    # The user's CURRENT role and active flag come from the DB, not the
+    # token: a demoted, banned or deleted admin's still-unexpired token must
+    # not keep RBAC management access.
+    role_id = current_role_id(claims)
     if not role_id:
         return False
     
@@ -545,7 +549,7 @@ def create_rbac_blueprint(role_model, permission_model, user_model,
         Assign a role to a user.
         
         Body (accepts either):
-            role (str): Role name to assign (preferred — e.g. "doctor")
+            role (str): Role name to assign (preferred, e.g. "doctor")
             role_id (int): Role ID to assign (legacy/internal)
         """
         claims = get_jwt()

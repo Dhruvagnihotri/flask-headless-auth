@@ -382,20 +382,25 @@ Request password reset email.
 **Request:**
 ```json
 {
-  "email": "user@example.com"
+  "email": "user@example.com",
+  "redirect_url": "https://yourapp.com/reset-password"
 }
 ```
 
 **Response (200):**
 ```json
 {
-  "message": "Password reset email sent if user exists"
+  "message": "If an account exists, a reset link has been sent."
 }
 ```
 
 **Features:**
 - Generates secure token (UUID)
-- 1-hour expiration
+- 1-hour expiration, single use (consumed atomically)
+- `redirect_url` (optional) is validated against the redirect allowlist before
+  the `send_password_reset_email(user, token, redirect_url)` hook runs; a
+  rejected or missing value is passed as `None`
+- A successful reset revokes all of the user's sessions
 - Audit logging
 - Returns same message even if user doesn't exist (security)
 
@@ -458,37 +463,83 @@ Resend email verification.
 
 ### OAuth Endpoints (`/api/auth`)
 
-#### **GET /api/auth/login/google**
-Initiate Google OAuth flow.
+#### **GET /api/auth/oauth/providers**
+Public. Which providers are usable (client id and secret configured and
+`AUTHSVC_ENABLE_OAUTH` on). Cached for 60s (`Cache-Control: public, max-age=60`).
+
+```json
+{"providers": {"google": true, "microsoft": false}, "enabled": ["google"]}
+```
+
+---
+
+#### **GET /api/auth/login/google** and **GET /api/auth/login/microsoft**
+Initiate the OAuth flow.
 
 **Query Parameters:**
-- `redirect_uri` (optional): Frontend URL to redirect after auth
+- `redirect_uri` (optional): frontend URL to return to. Validated against the
+  redirect allowlist (`AUTHSVC_ALLOWED_REDIRECT_ORIGINS` + `AUTHSVC_ALLOWED_REDIRECT_URLS`
+  + origin of `POST_LOGIN_REDIRECT_URL`/`FRONTEND_URL`); a rejected value falls
+  back to `POST_LOGIN_REDIRECT_URL`. Its path and query (e.g. `oauth_nonce`) are
+  returned verbatim.
+- Any other query parameter is carried through the round trip and exposed to
+  the app as `g.oauth_custom_data` in the callback request.
 
-**Response:** Redirects to Google login page
-
----
-
-#### **GET /api/auth/auth/google/callback**
-Google OAuth callback (handled automatically).
-
-**Response:** Redirects to frontend with tokens
-
----
-
-#### **GET /api/auth/login/microsoft**
-Initiate Microsoft OAuth flow.
-
-**Query Parameters:**
-- `redirect_uri` (optional): Frontend URL to redirect after auth
-
-**Response:** Redirects to Microsoft login page
+**Response:** 302 to the provider. If the provider is not configured:
+- fetch/XHR request (`X-Requested-With: XMLHttpRequest`, `Sec-Fetch-Mode` other
+  than `navigate`, or an `Accept` that doesn't prefer HTML):
+  `503 {"error": "oauth_provider_not_configured", "message": "..."}`
+- browser navigation or popup: 302 to the validated `redirect_uri` with
+  `?error=oauth_provider_not_configured`
 
 ---
 
-#### **GET /api/auth/auth/microsoft/callback**
-Microsoft OAuth callback (handled automatically).
+#### **GET /api/auth/auth/google/callback** and **GET /api/auth/auth/microsoft/callback**
+Provider callbacks (handled automatically). Never return 500.
 
-**Response:** Redirects to frontend with tokens
+**Success:** 302 to the frontend `redirect_uri`. Token placement depends on
+`AUTHSVC_TOKEN_DELIVERY` and `AUTHSVC_OAUTH_TOKEN_TRANSPORT`:
+
+| Delivery | Browser | Tokens in URL? | Cookies set at callback? |
+|---|---|---|---|
+| `cookies_only` | yes | no | yes |
+| `cookies_only` | no | yes | no |
+| `body_only` | any | yes | no |
+| `dual` | yes | yes | yes (not in `'code'` mode: set by `/oauth/exchange`) |
+| `dual` | no | yes | no |
+
+When tokens go in the URL:
+- `'query'` (legacy default, deprecated): `?...&access_token=...&refresh_token=...`
+- `'fragment'`: `?<original query>#access_token=...&refresh_token=...`
+- `'code'`: `?...&oauth_code=<code>`; no tokens anywhere in the URL
+
+**Failure:** 302 to the frontend URL with `?error=<code>` (existing query kept):
+`oauth_provider_not_configured`, `oauth_state_invalid`, `oauth_cancelled`
+(user denied consent), `oauth_failed`, `oauth_email_unverified`,
+`oauth_account_deactivated`, `token_generation_failed`.
+
+The `on_oauth_login(user, provider)` hook fires for returning users (not on
+the account-creating first sign-in); a returned dict replaces the user.
+
+---
+
+#### **POST /api/auth/oauth/exchange**
+Trade a one-time code from the `'code'` transport for tokens.
+
+**Request:** `{"code": "<oauth_code from the callback URL>"}`
+
+**Response:** identical to `POST /api/auth/login` (same delivery rules, session
+creation, `user.oauth_login` audit event). Errors:
+- `400 {"error": "invalid_or_expired_code"}`: bad signature, expired
+  (`AUTHSVC_OAUTH_CODE_TTL`, default 60s), malformed, or already used. A code
+  is single use even under concurrent requests across workers.
+- `403 {"error": "account_deactivated"}`: the user was deactivated in between.
+
+CSRF and rate limiting are the same as `/login`.
+
+**Migration from URL tokens:** upgrade the frontend to
+`@headlesskits/react-headless-auth` 1.3.0, then set
+`AUTHSVC_OAUTH_TOKEN_TRANSPORT = 'code'` (recommended) or `'fragment'`.
 
 ---
 
@@ -2567,20 +2618,28 @@ app.config['RATELIMIT_DEFAULT'] = '50000 per day; 5000 per hour'
 **Email Settings:**
 ```python
 # Email delivery is handled by your app via hooks (see Email Hooks section)
-# The library generates tokens and URLs — you send the emails
+# The library generates tokens and URLs; you send the emails
 app.config['FRONTEND_URL'] = 'https://yourapp.com'  # Used to build verification/reset URLs
 ```
 
 **Email Hooks:**
 ```python
 @auth.hook('send_verification_email')
-def send_verification(user, token, verification_url):
+def send_verification(user, token):
     # Use any email service: SendGrid, SES, Resend, Postmark, etc.
-    send_email(to=user['email'], subject='Verify your email', body=verification_url)
+    url = f"{app.config['FRONTEND_URL']}/confirm-email?token={token}"
+    send_email(to=user['email'], subject='Verify your email', body=url)
 
 @auth.hook('send_password_reset_email')
-def send_reset(user, token, reset_url):
-    send_email(to=user['email'], subject='Reset your password', body=reset_url)
+def send_reset(user, token, redirect_url):
+    # redirect_url is None or an allowlisted URL (validated by the library
+    # before this hook runs); fall back to your own default.
+    base = redirect_url or f"{app.config['FRONTEND_URL']}/reset-password"
+    send_email(to=user['email'], subject='Reset your password', body=f"{base}?token={token}")
+
+@auth.hook('send_mfa_code')
+def send_mfa(user, code):
+    send_email(to=user['email'], subject='Your sign-in code', body=code)
 
 @auth.hook('send_welcome_email')
 def send_welcome(user):
@@ -2597,8 +2656,27 @@ app.config['GOOGLE_CLIENT_SECRET'] = 'your-google-client-secret'
 app.config['MICROSOFT_CLIENT_ID'] = 'your-microsoft-client-id'
 app.config['MICROSOFT_CLIENT_SECRET'] = 'your-microsoft-client-secret'
 
-# Redirect URL (frontend)
+# Redirect URL (frontend). Its origin is implicitly an allowed redirect target.
 app.config['POST_LOGIN_REDIRECT_URL'] = 'http://localhost:3000/dashboard'
+
+# Redirect allowlist: both keys are honoured and merged (origins compared)
+app.config['AUTHSVC_ALLOWED_REDIRECT_ORIGINS'] = ['https://yourapp.com']
+app.config['AUTHSVC_ALLOWED_REDIRECT_URLS'] = ['https://yourapp.com/reset-password']
+
+# How OAuth tokens travel in the redirect URL: 'query' (default, deprecated),
+# 'fragment', or 'code' (recommended; needs react-headless-auth >= 1.3.0)
+app.config['AUTHSVC_OAUTH_TOKEN_TRANSPORT'] = 'code'
+app.config['AUTHSVC_OAUTH_CODE_TTL'] = 60          # seconds
+
+# Microsoft work/school accounts: trust the (unverified) email claim anyway
+app.config['AUTHSVC_MICROSOFT_TRUST_UNVERIFIED_EMAIL'] = False
+
+# Profile fields /update_user may write (default: the built-in profile fields)
+app.config['AUTHSVC_USER_UPDATABLE_FIELDS'] = ['first_name', 'last_name', 'phone_number']
+
+# MFA one-time codes (sent by your send_mfa_code hook)
+app.config['AUTHSVC_MFA_CODE_TTL'] = 300
+app.config['AUTHSVC_MFA_MAX_ATTEMPTS'] = 5
 ```
 
 **Cache Settings:**

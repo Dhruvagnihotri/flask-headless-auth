@@ -54,8 +54,12 @@ Available hooks:
 
     Email hooks (app provides the email delivery):
     send_verification_email  (user, token) -> None
-    send_password_reset_email(user, token) -> None
+    send_password_reset_email(user, token, redirect_url) -> None
     send_welcome_email       (user)        -> None
+    send_mfa_code            (user, code)  -> None
+
+    on_oauth_login fires for returning OAuth users only (not on the first,
+    account-creating sign-in). A returned dict replaces the user dict.
 """
 
 import logging
@@ -95,16 +99,19 @@ class HooksManager:
         'on_oauth_login',
     })
 
-    # Email hooks — the app sends the actual emails.
+    # Email hooks: the app sends the actual emails.
     # send_verification_email:      (user_dict, token)
     # send_password_reset_email:    (user_dict, token, redirect_url|None)
-    #   redirect_url is passed through as-is from the request.
-    #   The consuming app should validate it (e.g. against an allowlist).
+    #   redirect_url is None or a URL whose origin passed the redirect
+    #   allowlist (utils.redirect.validate_redirect_url). Rejected values
+    #   arrive as None so the hook can fall back to its default URL.
     # send_welcome_email:           (user_dict)
+    # send_mfa_code:                (user_dict, code)
     EMAIL_HOOKS = frozenset({
         'send_verification_email',
         'send_password_reset_email',
         'send_welcome_email',
+        'send_mfa_code',
     })
 
     ALL_HOOKS = frozenset({
@@ -123,6 +130,7 @@ class HooksManager:
         'send_verification_email',
         'send_password_reset_email',
         'send_welcome_email',
+        'send_mfa_code',
     })
 
     def __init__(self):
