@@ -54,6 +54,8 @@ def create_admin_blueprint(user_model, audit_manager,
         Flask Blueprint with admin routes
     """
     bp = Blueprint(blueprint_name, __name__)
+    from flask_headless_auth.utils.errors import install_error_contract
+    install_error_contract(bp)
 
     # Helper to get db session
     def _db():

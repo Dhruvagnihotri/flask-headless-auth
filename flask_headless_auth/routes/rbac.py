@@ -134,6 +134,8 @@ def create_rbac_blueprint(role_model, permission_model, user_model,
         Flask Blueprint with RBAC management routes
     """
     rbac_bp = Blueprint(blueprint_name, __name__)
+    from flask_headless_auth.utils.errors import install_error_contract
+    install_error_contract(rbac_bp)
     
     rbac_manager = RBACManager(
         role_model=role_model,

@@ -238,6 +238,17 @@ def _get_checker():
 # Decorators for route protection
 # ---------------------------------------------------------------------------
 
+def _forbidden(msg, code='forbidden'):
+    """403 for the RBAC decorators: legacy ``msg`` plus error/code/message."""
+    if 'no role' in msg:
+        code = 'no_role'
+    elif 'permission' in msg:
+        code = 'missing_permission'
+    elif 'role' in msg:
+        code = 'insufficient_role'
+    return jsonify({'msg': msg, 'error': msg, 'code': code, 'message': msg}), 403
+
+
 def role_required_authsvc(required_role):
     """
     Decorator: Require user to have a specific role.
@@ -260,15 +271,15 @@ def role_required_authsvc(required_role):
                 return f(*args, **kwargs)
 
             claims = get_jwt()
-            user_role_id = claims.get('role')
+            user_role_id = current_role_id(claims)
 
             if user_role_id is None:
-                return jsonify({"msg": "Access forbidden: no role assigned"}), 403
+                return _forbidden("Access forbidden: no role assigned")
 
             # If required_role is an integer, compare directly with role_id
             if isinstance(required_role, int):
                 if user_role_id != required_role:
-                    return jsonify({"msg": "Access forbidden: insufficient role"}), 403
+                    return _forbidden("Access forbidden: insufficient role")
             else:
                 # String comparison: look up role name from database
                 checker = _get_checker()
@@ -276,11 +287,11 @@ def role_required_authsvc(required_role):
                 if Role:
                     role = Role.query.get(user_role_id)
                     if not role or role.name != required_role:
-                        return jsonify({"msg": "Access forbidden: insufficient role"}), 403
+                        return _forbidden("Access forbidden: insufficient role")
                 else:
                     # Fallback: direct comparison (backwards compatible)
                     if user_role_id != required_role:
-                        return jsonify({"msg": "Access forbidden: insufficient role"}), 403
+                        return _forbidden("Access forbidden: insufficient role")
             
             return f(*args, **kwargs)
         return wrapper
@@ -303,10 +314,10 @@ def roles_required(*required_roles):
                 return f(*args, **kwargs)
 
             claims = get_jwt()
-            user_role_id = claims.get('role')
+            user_role_id = current_role_id(claims)
 
             if user_role_id is None:
-                return jsonify({"msg": "Access forbidden: no role assigned"}), 403
+                return _forbidden("Access forbidden: no role assigned")
 
             checker = _get_checker()
             Role = checker.role_model
@@ -314,7 +325,7 @@ def roles_required(*required_roles):
             if Role:
                 role = Role.query.get(user_role_id)
                 if not role:
-                    return jsonify({"msg": "Access forbidden: invalid role"}), 403
+                    return _forbidden("Access forbidden: invalid role")
                 
                 # Check if user's role name matches any of the required roles
                 role_names = set()
@@ -328,7 +339,7 @@ def roles_required(*required_roles):
                 if role.name in role_names or role.id in role_ids:
                     return f(*args, **kwargs)
             
-            return jsonify({"msg": "Access forbidden: insufficient role"}), 403
+            return _forbidden("Access forbidden: insufficient role")
         return wrapper
     return decorator
 
@@ -355,19 +366,15 @@ def permission_required(required_permission):
                 return f(*args, **kwargs)
             
             claims = get_jwt()
-            role_id = claims.get('role')
+            role_id = current_role_id(claims)
             
             if role_id is None:
-                return jsonify({
-                    "msg": "Access forbidden: no role assigned"
-                }), 403
+                return _forbidden("Access forbidden: no role assigned")
             
             checker = _get_checker()
             
             if not checker.check_permission(role_id, required_permission):
-                return jsonify({
-                    "msg": f"Access forbidden: missing permission '{required_permission}'"
-                }), 403
+                return _forbidden(f"Access forbidden: missing permission '{required_permission}'")
             
             return f(*args, **kwargs)
         return wrapper
@@ -390,17 +397,15 @@ def permissions_required(*required_permissions):
                 return f(*args, **kwargs)
             
             claims = get_jwt()
-            role_id = claims.get('role')
+            role_id = current_role_id(claims)
             
             if role_id is None:
-                return jsonify({"msg": "Access forbidden: no role assigned"}), 403
+                return _forbidden("Access forbidden: no role assigned")
             
             checker = _get_checker()
             
             if not checker.check_permissions(role_id, required_permissions, require_all=True):
-                return jsonify({
-                    "msg": f"Access forbidden: missing one or more required permissions"
-                }), 403
+                return _forbidden(f"Access forbidden: missing one or more required permissions")
             
             return f(*args, **kwargs)
         return wrapper
@@ -423,17 +428,15 @@ def any_permission(*required_permissions):
                 return f(*args, **kwargs)
             
             claims = get_jwt()
-            role_id = claims.get('role')
+            role_id = current_role_id(claims)
             
             if role_id is None:
-                return jsonify({"msg": "Access forbidden: no role assigned"}), 403
+                return _forbidden("Access forbidden: no role assigned")
             
             checker = _get_checker()
             
             if not checker.check_permissions(role_id, required_permissions, require_all=False):
-                return jsonify({
-                    "msg": f"Access forbidden: need one of {list(required_permissions)}"
-                }), 403
+                return _forbidden(f"Access forbidden: need one of {list(required_permissions)}")
             
             return f(*args, **kwargs)
         return wrapper

@@ -25,9 +25,22 @@ from flask_headless_auth.utils.redirect import append_query_params, set_fragment
 
 logger = logging.getLogger(__name__)
 
-#: Query/fragment keys that carry credentials; stripped from redirect URLs
-#: before the library appends its own values.
-URL_CREDENTIAL_KEYS = ('access_token', 'refresh_token', 'oauth_code', 'error')
+#: Query/fragment keys that carry credentials or results; stripped from
+#: redirect URLs before the library appends its own values.
+URL_CREDENTIAL_KEYS = ('access_token', 'refresh_token', 'oauth_code', 'error',
+                       'mfa_required', 'mfa_ticket')
+
+#: Claims the custom_access_token hook may not change (identity, session
+#: binding and JWT structure). Attempts are logged and ignored.
+RESERVED_CLAIMS = frozenset({
+    'id', 'role', 'session_id', 'type', 'jti', 'sub', 'exp', 'iat', 'nbf',
+    'fresh', 'csrf', 'iss', 'aud',
+})
+
+#: Error code for a failed token mint during an OAuth callback. Shares the
+#: oauth_ prefix with every other OAuth error since 0.3.0 (was
+#: 'token_generation_failed').
+ERROR_TOKEN_GENERATION_FAILED = 'oauth_token_generation_failed'
 
 OAUTH_TOKEN_TRANSPORTS = ('query', 'fragment', 'code')
 
@@ -154,14 +167,26 @@ class TokenManager:
             claims.update(additional_claims)
 
         # ------- custom_access_token hook (Supabase parity) -------
-        # Allows the app to inject custom claims (tenant_id, org, etc.)
+        # Allows the app to inject custom claims (tenant_id, org, etc.).
+        # Reserved claims (identity, session binding, JWT structure) are
+        # restored afterwards: a hook that rewrote 'id' or 'session_id' could
+        # otherwise mint a token for another user or an unrevokable session.
         hooks = _get_hooks_manager()
         if hooks and hooks.has_hooks('custom_access_token'):
+            protected = {k: claims[k] for k in RESERVED_CLAIMS if k in claims}
             try:
-                modified = hooks.fire('custom_access_token', user, claims,
-                                      default_return=claims)
+                working = dict(claims)  # hooks may mutate in place and return None
+                modified = hooks.fire('custom_access_token', user, working,
+                                      default_return=working)
                 if isinstance(modified, dict):
-                    claims = modified
+                    tampered = sorted(
+                        k for k in RESERVED_CLAIMS
+                        if k in modified and (k not in protected or modified[k] != protected[k]))
+                    if tampered:
+                        logger.warning(
+                            f'custom_access_token hook tried to set reserved claims {tampered}; ignored')
+                    claims = {k: v for k, v in modified.items() if k not in RESERVED_CLAIMS}
+                    claims.update(protected)
             except Exception as exc:
                 logger.warning(f'custom_access_token hook failed: {exc}')
 
@@ -216,7 +241,33 @@ class TokenManager:
                 final_jti = placeholder_jti
             audit_mgr.enforce_single_session(user['id'], final_jti)
 
-        return {'access_token': access_token, 'refresh_token': refresh_token}
+        tokens = {'access_token': access_token, 'refresh_token': refresh_token}
+        tokens.update(self._expiry_metadata(access_token))
+        return tokens
+
+    @staticmethod
+    def _expiry_metadata(access_token):
+        """``expires_in`` (seconds) and ``access_token_expires_at`` (unix
+        seconds) for the access token; both None if it never expires.
+
+        Part of every token response since 0.3.0, in every delivery mode, so
+        a cookies_only client (which can't read its HttpOnly token) can still
+        schedule a proactive refresh.
+        """
+        try:
+            exp = decode_token(access_token, allow_expired=True).get('exp')
+        except Exception:
+            exp = None
+        if not exp:
+            return {'expires_in': None, 'access_token_expires_at': None}
+        exp = int(exp)
+        return {'expires_in': max(0, exp - int(time.time())), 'access_token_expires_at': exp}
+
+    @staticmethod
+    def _with_expiry(response_data, tokens):
+        response_data['expires_in'] = tokens.get('expires_in')
+        response_data['access_token_expires_at'] = tokens.get('access_token_expires_at')
+        return response_data
 
     # ------------------------------------------------------------------
     # Token delivery modes
@@ -250,14 +301,14 @@ class TokenManager:
                     'role': user.get('role_id', 2)
                 }
             }
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
             if is_browser:
                 set_access_cookies(response, tokens['access_token'])
                 set_refresh_cookies(response, tokens['refresh_token'])
             else:
                 response_data['access_token'] = tokens['access_token']
                 response_data['refresh_token'] = tokens['refresh_token']
-                response = make_response(jsonify(response_data))
+                response = make_response(jsonify(self._with_expiry(response_data, tokens)))
 
         elif delivery_mode == 'body_only':
             response_data = {
@@ -265,7 +316,7 @@ class TokenManager:
                 'access_token': tokens['access_token'],
                 'refresh_token': tokens['refresh_token']
             }
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
 
         elif delivery_mode == 'dual':
             response_data = {
@@ -273,7 +324,7 @@ class TokenManager:
                 'access_token': tokens['access_token'],
                 'refresh_token': tokens['refresh_token']
             }
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
             if is_browser:
                 set_access_cookies(response, tokens['access_token'])
                 set_refresh_cookies(response, tokens['refresh_token'])
@@ -284,7 +335,7 @@ class TokenManager:
                 'msg': 'Login successful',
                 'user': {'id': user['id'], 'email': user['email']}
             }
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
             if is_browser:
                 set_access_cookies(response, tokens['access_token'])
                 set_refresh_cookies(response, tokens['refresh_token'])
@@ -336,7 +387,8 @@ class TokenManager:
                 old_session_id = claims.get('session_id')
                 if old_jti:
                     session_alive = audit_mgr.touch_session(
-                        old_jti, session_id=old_session_id, issued_at=claims.get('iat'))
+                        old_jti, session_id=old_session_id, issued_at=claims.get('iat'),
+                        user_id=user.get('id'))
                     if not session_alive:
                         # Session expired due to inactivity -- force re-login
                         response = make_response(jsonify({
@@ -385,14 +437,14 @@ class TokenManager:
 
         if delivery_mode == 'cookies_only':
             response_data = {'msg': 'Token refreshed successfully'}
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
             if is_browser:
                 set_access_cookies(response, tokens['access_token'])
                 set_refresh_cookies(response, tokens['refresh_token'])
             else:
                 response_data['access_token'] = tokens['access_token']
                 response_data['refresh_token'] = tokens['refresh_token']
-                response = make_response(jsonify(response_data))
+                response = make_response(jsonify(self._with_expiry(response_data, tokens)))
 
         elif delivery_mode == 'body_only':
             response_data = {
@@ -400,7 +452,7 @@ class TokenManager:
                 'access_token': tokens['access_token'],
                 'refresh_token': tokens['refresh_token']
             }
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
 
         elif delivery_mode == 'dual':
             response_data = {
@@ -408,14 +460,14 @@ class TokenManager:
                 'access_token': tokens['access_token'],
                 'refresh_token': tokens['refresh_token']
             }
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
             if is_browser:
                 set_access_cookies(response, tokens['access_token'])
                 set_refresh_cookies(response, tokens['refresh_token'])
 
         else:
             response_data = {'msg': 'Token refreshed successfully'}
-            response = make_response(jsonify(response_data))
+            response = make_response(jsonify(self._with_expiry(response_data, tokens)))
             if is_browser:
                 set_access_cookies(response, tokens['access_token'])
                 set_refresh_cookies(response, tokens['refresh_token'])
@@ -434,6 +486,12 @@ class TokenManager:
         * ``'fragment'`` ``#access_token=...&refresh_token=...``
         * ``'code'``     ``?oauth_code=<one-time code>``; tokens are only ever
                          issued by ``POST /oauth/exchange``
+
+        Users with ``mfa_enabled`` get NO tokens or cookies here (0.3.0): a
+        code is sent through ``send_mfa_code`` and the redirect carries
+        ``mfa_required=1&mfa_ticket=...`` (query, or fragment for the
+        fragment transport). With the code transport the one-time code is
+        issued as usual and ``/oauth/exchange`` answers with the ticket.
 
         The redirect URL's own path and query (e.g. a frontend ``oauth_nonce``)
         are preserved verbatim. Errors are always ``?error=<code>``.
@@ -465,6 +523,9 @@ class TokenManager:
                 response.headers['Location'] = location
                 return response
 
+            if user.get('mfa_enabled'):
+                return self._redirect_with_mfa_ticket(user, original_uri, transport)
+
             tokens = self.generate_token_authsvc(user, audit_action='user.oauth_login')
             location = original_uri
             if url_delivery:
@@ -490,8 +551,26 @@ class TokenManager:
             # Built from the ORIGINAL redirect URL (never a token-bearing one)
             # and appended properly even if it already has a query string.
             error_response.headers['Location'] = append_query_params(
-                original_uri, {'error': 'token_generation_failed'}, drop_keys=URL_CREDENTIAL_KEYS)
+                original_uri, {'error': ERROR_TOKEN_GENERATION_FAILED}, drop_keys=URL_CREDENTIAL_KEYS)
             return error_response
+
+    def _redirect_with_mfa_ticket(self, user, redirect_uri, transport):
+        from flask_headless_auth.managers.mfa import start_challenge, MFANotConfigured
+        try:
+            ticket = start_challenge(self.user_data_access, user)
+        except MFANotConfigured:
+            logger.error("OAuth login for an MFA user but no send_mfa_code hook is registered")
+            location = append_query_params(
+                redirect_uri, {'error': 'oauth_mfa_unavailable'}, drop_keys=URL_CREDENTIAL_KEYS)
+        else:
+            params = {'mfa_required': '1', 'mfa_ticket': ticket}
+            if transport == 'fragment':
+                location = set_fragment_params(redirect_uri, params, drop_query_keys=URL_CREDENTIAL_KEYS)
+            else:
+                location = append_query_params(redirect_uri, params, drop_keys=URL_CREDENTIAL_KEYS)
+        response = make_response('', 302)
+        response.headers['Location'] = location
+        return response
 
     def exchange_oauth_code(self, code):
         """
@@ -501,15 +580,22 @@ class TokenManager:
         issues tokens exactly like a normal login with the same audit action as
         an OAuth login (``user.oauth_login``) and the same delivery rules as
         ``/login`` (cookies for browsers in cookies_only/dual, tokens in the
-        JSON body for body_only/dual and for non-browser clients).
+        JSON body for body_only/dual and for non-browser clients). For an
+        ``mfa_enabled`` user it sends a code and answers
+        ``{mfa_required: true, mfa_ticket}`` instead (no tokens).
         """
-        from flask_headless_auth.managers.oauth_code import redeem_oauth_code
+        from flask_headless_auth.managers.oauth_code import redeem_oauth_code, maybe_purge_expired_codes
 
-        invalid = (jsonify({'error': 'invalid_or_expired_code'}), 400)
+        invalid = (jsonify({
+            'error': 'invalid_or_expired_code',
+            'code': 'invalid_or_expired_code',
+            'message': 'This sign-in link has expired or was already used. Please sign in again.',
+        }), 400)
         if not self.user_data_access:
             return jsonify({'error': 'TokenManager requires user_data_access for this operation'}), 500
 
         user_id = redeem_oauth_code(code, self.user_data_access, cache=self.cache)
+        maybe_purge_expired_codes(self.user_data_access)
         if user_id is None:
             return invalid
         user = self.user_data_access.get_user_by_id(user_id)
@@ -519,17 +605,99 @@ class TokenManager:
             return jsonify({
                 'error': 'account_deactivated',
                 'error_code': 'ACCOUNT_DEACTIVATED',
+                'code': 'account_deactivated',
+                'message': 'Your account has been deactivated. Contact your administrator.',
             }), 403
+        if user.get('mfa_enabled'):
+            from flask_headless_auth.managers.mfa import start_challenge, MFANotConfigured
+            try:
+                ticket = start_challenge(self.user_data_access, user)
+            except MFANotConfigured:
+                return jsonify({
+                    'error': 'MFA delivery not configured. Register a send_mfa_code hook.',
+                    'error_code': 'MFA_NOT_CONFIGURED',
+                    'code': 'mfa_not_configured',
+                    'message': 'Two-factor sign-in is not available right now.',
+                }), 501
+            return jsonify({
+                'message': 'MFA token sent to your registered contact',
+                'mfa_required': True,
+                'mfa_ticket': ticket,
+            }), 200
         return self.generate_token_and_set_cookies(user, audit_action='user.oauth_login')
 
     # ------------------------------------------------------------------
     # Token blacklisting + session revocation
     # ------------------------------------------------------------------
 
+    def _blacklist_jti(self, jti, exp=None):
+        """Blacklist one jti in the DB and (if configured) the cache."""
+        if not self.user_data_access.is_token_blacklisted(jti):
+            self.user_data_access.blacklist_token(jti)
+
+        # Mirror into cache (Redis, if the app configured one) so the
+        # per-request hot-path check in core.py's token_in_blocklist_loader
+        # never has to hit the DB for the common case. TTL matches the
+        # token's own remaining lifetime, so the entry disappears exactly
+        # when it would have stopped mattering anyway.
+        if self.cache is not None and exp:
+            # time.time(), NOT datetime.utcnow().timestamp(); the latter
+            # treats the naive UTC datetime as local time on .timestamp(),
+            # silently shifting the result by the server's UTC offset.
+            ttl = max(1, int(exp - time.time()))
+            try:
+                self.cache.set(self.BLACKLIST_CACHE_KEY.format(jti=jti), True, timeout=ttl)
+            except Exception as cache_error:
+                # Cache is a fast-path optimization; the DB write above
+                # already succeeded, so a cache failure must not fail logout.
+                logger.warning(f"Failed to cache blacklist entry for jti {jti}: {cache_error}")
+
+    @staticmethod
+    def _presented_refresh_claims(access_claims):
+        """Decoded refresh token sent with this request (cookie or JSON body),
+        if it belongs to the same user as ``access_claims``; else None."""
+        name = current_app.config.get('JWT_REFRESH_COOKIE_NAME', 'refresh_token_cookie')
+        raw = request.cookies.get(name)
+        if not raw:
+            body = request.get_json(silent=True)
+            if isinstance(body, dict):
+                raw = body.get('refresh_token')
+        if not isinstance(raw, str) or not raw or len(raw) > 8192:
+            return None
+        try:
+            refresh_claims = decode_token(raw, allow_expired=True)
+        except Exception:
+            return None
+        if refresh_claims.get('type') != 'refresh':
+            return None
+        identity_key = current_app.config.get('JWT_IDENTITY_CLAIM', 'sub')
+        if refresh_claims.get('id') != access_claims.get('id') or \
+                refresh_claims.get(identity_key) != access_claims.get(identity_key):
+            return None
+        return refresh_claims
+
+    def revoke_current_tokens(self):
+        """Blacklist the request's access token and, when presented, its
+        refresh token. Returns the decoded access claims."""
+        verify_jwt_in_request()
+        claims = get_jwt()
+        if claims.get('jti'):
+            self._blacklist_jti(claims['jti'], claims.get('exp'))
+        refresh_claims = self._presented_refresh_claims(claims)
+        if refresh_claims and refresh_claims.get('jti'):
+            self._blacklist_jti(refresh_claims['jti'], refresh_claims.get('exp'))
+        return claims
+
     def blacklist_token_authsvc(self):
         """
         Blacklist the current JWT AND revoke its session.
         Automatically logs the logout event.
+
+        Since 0.3.0 the refresh token sent with the logout request (refresh
+        cookie, or ``refresh_token`` in the JSON body) is blacklisted too, so
+        logout ends the session even when session tracking is unavailable
+        (AUTHSVC_ENABLE_AUDIT=False), where it used to stay refreshable for
+        its full 30 days.
         """
         try:
             verify_jwt_in_request()
@@ -550,36 +718,14 @@ class TokenManager:
                 # a hook can't veto a logout.
                 hooks.fire('before_logout', user_id, claims)
 
+            refresh_claims = self._presented_refresh_claims(claims)
+            if refresh_claims and refresh_claims.get('jti'):
+                self._blacklist_jti(refresh_claims['jti'], refresh_claims.get('exp'))
+
             if self.user_data_access.is_token_blacklisted(jti):
                 return jsonify({'msg': 'Token is already blacklisted.'}), 200
 
-            self.user_data_access.blacklist_token(jti)
-
-            # Mirror into cache (Redis, if the app configured one) so the
-            # per-request hot-path check in core.py's token_in_blocklist_loader
-            # never has to hit the DB for the common case. TTL matches the
-            # token's own remaining lifetime, so the entry disappears exactly
-            # when it would have stopped mattering anyway, no cleanup job
-            # needed (unlike the MySQL table below, which has none).
-            if self.cache is not None:
-                exp = claims.get('exp')
-                if exp:
-                    # time.time(), NOT datetime.utcnow().timestamp(); the
-                    # latter treats the naive UTC datetime as local time on
-                    # .timestamp(), silently shifting the result by the
-                    # server's UTC offset (confirmed: gave a ~1s TTL instead
-                    # of ~900s on a UTC-7 machine, which would have expired
-                    # every blacklist entry almost immediately and made
-                    # revoked tokens valid again after 1 second).
-                    ttl = max(1, int(exp - time.time()))
-                    try:
-                        self.cache.set(self.BLACKLIST_CACHE_KEY.format(jti=jti), True, timeout=ttl)
-                    except Exception as cache_error:
-                        # Cache is a fast-path optimization, not the source
-                        # of truth when it's down; the MySQL write above
-                        # already succeeded, so a cache failure here must
-                        # not fail the logout itself.
-                        logger.warning(f"Failed to cache blacklist entry for jti {jti}: {cache_error}")
+            self._blacklist_jti(jti, claims.get('exp'))
 
             # Revoke the session + audit log
             audit_mgr = _get_audit_manager()

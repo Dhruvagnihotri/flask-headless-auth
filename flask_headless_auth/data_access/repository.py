@@ -86,8 +86,30 @@ class SQLAlchemyUserRepository(UserDataAccess):
             email: User's email address
             include_password_hash: If True, includes password_hash for authentication
         """
-        user = self.User.query.filter_by(email=email).first()
+        user = self._find_user_model_by_email(email)
         return self._to_dict(user, include_password_hash=include_password_hash) if user else None
+
+    def _find_user_model_by_email(self, email):
+        """Case-insensitive email lookup that still uses the email index.
+
+        New rows are stored normalized (stripped, lowercased), so the exact
+        match on the normalized value hits the unique index for them. Rows
+        written with mixed case by 0.2.x only match the ``lower()`` fallback,
+        which can't use a plain index; it only runs on a miss. On MySQL with
+        a case-insensitive collation (the default) the first query already
+        matches those rows.
+        """
+        if not isinstance(email, str) or not email.strip():
+            return None
+        normalized = email.strip().lower()
+        user = self.User.query.filter_by(email=normalized).first()
+        if user is not None:
+            return user
+        from sqlalchemy import func
+        return (self.User.query
+                .filter(func.lower(self.User.email) == normalized)
+                .order_by(self.User.id)
+                .first())
     
     def create_user(self, user_data: Dict[str, Any], commit: bool = True) -> Dict[str, Any]:
         """
@@ -158,6 +180,24 @@ class SQLAlchemyUserRepository(UserDataAccess):
     def set_password(self, password: str) -> str:
         """Hash password."""
         return generate_password_hash(password)
+
+    _dummy_hash = None
+
+    def dummy_password_check(self, provided_password) -> bool:
+        """Spend the same time as a real check, for accounts that don't exist.
+
+        Without it a login for an unknown email returned measurably faster
+        than one for a real account with a wrong password, which let an
+        attacker enumerate registered emails by timing. Always returns False.
+        """
+        if SQLAlchemyUserRepository._dummy_hash is None:
+            SQLAlchemyUserRepository._dummy_hash = generate_password_hash('authsvc-dummy-password')
+        candidate = provided_password if isinstance(provided_password, str) and provided_password else 'x'
+        try:
+            check_password_hash(SQLAlchemyUserRepository._dummy_hash, candidate)
+        except Exception:
+            pass
+        return False
     
     def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
         """Get user by ID."""
@@ -240,6 +280,16 @@ class SQLAlchemyUserRepository(UserDataAccess):
         if commit:
             self._commit()
     
+    def latest_password_reset_requested_at(self, user_id: int) -> Optional[datetime]:
+        """``created_at`` of the user's newest outstanding reset token, or None."""
+        if self.PasswordResetToken is None or not hasattr(self.PasswordResetToken, 'created_at'):
+            return None
+        row = (self.PasswordResetToken.query
+               .filter_by(user_id=user_id)
+               .order_by(self.PasswordResetToken.created_at.desc())
+               .first())
+        return row.created_at if row else None
+
     def verify_password_reset_token(self, token: str) -> Optional[int]:
         """Verify password reset token and return user_id."""
         reset_token = self.PasswordResetToken.query.filter_by(
@@ -327,6 +377,30 @@ class SQLAlchemyUserRepository(UserDataAccess):
             logger.warning(f"Token blacklist check failed (schema mismatch?): {e}")
             return False  # Assume not blacklisted if we can't check
     
+    def purge_blacklist_entries(self, jti_prefix: str, older_than: datetime) -> int:
+        """Delete blacklist rows whose jti starts with ``jti_prefix`` and that
+        were created before ``older_than``. Returns the number deleted.
+
+        Used to clean up burned one-time OAuth codes (``oauth_code:<jti>``),
+        which are worthless once their short TTL has passed.
+        """
+        model = self.BlacklistedToken
+        if model is None or not hasattr(model, 'created_at'):
+            return 0
+        try:
+            deleted = model.query.filter(
+                model.jti.like(f'{jti_prefix}%'),
+                model.created_at < older_than,
+            ).delete(synchronize_session=False)
+            self._commit()
+            return deleted or 0
+        except Exception:
+            try:
+                self.db.session.rollback()
+            except Exception:
+                pass
+            raise
+
     def filter_valid_fields(self, data: Dict[str, Any], model) -> Dict[str, Any]:
         """Filter data to include only valid model fields."""
         model_fields = {column.key for column in inspect(model).mapper.column_attrs}

@@ -317,11 +317,16 @@ class Config:
     JWT_COOKIE_HTTPONLY = True  # XSS protection
     JWT_COOKIE_SAMESITE = 'Strict'  # CSRF protection
     
-    # CORS (your frontend URLs)
+    # CORS (your frontend URLs). Optional since 0.3.0: when unset it is
+    # derived from AUTHSVC_ALLOWED_REDIRECT_ORIGINS / _URLS,
+    # POST_LOGIN_REDIRECT_URL and FRONTEND_URL. '*' is served WITHOUT
+    # credentials (and logs a warning).
     AUTHSVC_CORS_ORIGINS = [
         'http://localhost:3000',  # Local dev
         'https://yourapp.com',    # Production
     ]
+    AUTHSVC_CORS_EXTRA_ALLOW_HEADERS = []          # e.g. ['X-Tenant-ID']
+    AUTHSVC_CORS_EXPOSE_HEADERS = ['Authorization', 'Content-Type', 'X-Request-ID']
     
     # OAuth (optional)
     AUTHSVC_ENABLE_OAUTH = True
@@ -340,6 +345,19 @@ class Config:
     # Rate Limiting (optional)
     RATELIMIT_ENABLED = True
     RATELIMIT_STORAGE_URL = os.getenv('REDIS_URL')
+    # Per-route limits (0.3.0, per client IP). None or '' disables one.
+    AUTHSVC_RATE_LIMIT_LOGIN = '20 per minute; 200 per hour'
+    AUTHSVC_RATE_LIMIT_REGISTER = '10 per minute; 100 per hour'
+    AUTHSVC_RATE_LIMIT_VERIFY_MFA = '10 per minute; 50 per hour'
+    AUTHSVC_RATE_LIMIT_OAUTH_EXCHANGE = '30 per minute'
+    AUTHSVC_RATE_LIMIT_PASSWORD_RESET = '5 per minute; 30 per hour'
+    AUTHSVC_PASSWORD_RESET_COOLDOWN_SECONDS = 60   # per recipient
+    # Failed-login lockout, counted per IP AND per account
+    AUTHSVC_MAX_LOGIN_ATTEMPTS = 5
+    AUTHSVC_MAX_LOGIN_ATTEMPTS_PER_ACCOUNT = 10
+    # Behind a load balancer, apply werkzeug's ProxyFix or every client
+    # shares the proxy's IP for these counters:
+    #   app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
     
     # Frontend redirect (for OAuth). Its origin is implicitly allowed as a
     # redirect target.
@@ -398,9 +416,19 @@ POST   /api/auth/reset-password/<token>      Reset password (single use, 1 hour)
 ### 🔒 MFA (Multi-Factor Auth)
 ```
 POST   /api/auth/login               For mfa_enabled users: sends a one-time code via
-                                     your send_mfa_code hook, returns {"mfa_required": true}
-POST   /api/auth/verify-mfa          {"email", "token"} -> tokens (5 guesses per code)
+                                     your send_mfa_code hook, returns
+                                     {"mfa_required": true, "mfa_ticket": "...", "message"}
+POST   /api/auth/verify-mfa          {"mfa_ticket", "code"} -> tokens (5 guesses per code).
+                                     The code may also be sent as "token" or "mfa_token";
+                                     legacy clients may send "email" instead of the ticket.
 ```
+
+The `mfa_ticket` is signed, single purpose and valid for
+`AUTHSVC_MFA_TICKET_TTL` seconds (default 300). OAuth sign-ins of `mfa_enabled`
+users never receive tokens or cookies from the callback: the redirect carries
+`mfa_required=1&mfa_ticket=...` (in the fragment for the `'fragment'`
+transport, in the query otherwise), and with the `'code'` transport
+`/oauth/exchange` answers `{"mfa_required": true, "mfa_ticket": "..."}`.
 
 ---
 
@@ -420,8 +448,42 @@ browser mode nothing goes in the URL, as before.
 The redirect URL's own path and query (for example the frontend's
 `oauth_nonce`) are kept verbatim. Errors always arrive as `?error=<code>`:
 `oauth_provider_not_configured`, `oauth_state_invalid`, `oauth_cancelled`,
-`oauth_failed`, `oauth_email_unverified`, `oauth_account_deactivated`, or
-`token_generation_failed`. Callbacks never answer 500.
+`oauth_failed`, `oauth_email_unverified`, `oauth_account_deactivated`,
+`oauth_link_denied`, `oauth_mfa_unavailable` or
+`oauth_token_generation_failed` (called `token_generation_failed` before
+0.3.0). Callbacks never answer 500.
+
+### Login CSRF protection and PKCE (0.3.0)
+
+`/login/<provider>` sets a short-lived (10 minute) HttpOnly, SameSite=Lax
+cookie named `authsvc_oauth_<hash>` (Secure on https) scoped to the auth URL
+prefix. It holds a hash of the OAuth state's nonce and the PKCE
+`code_verifier`. The callback refuses a state whose cookie is missing or
+different with `?error=oauth_state_invalid`, so an attacker can't make a
+victim's browser finish an OAuth login the attacker started. This needs the
+browser to navigate top level to `/login/<provider>` (both the redirect and
+the popup flows of `@headlesskits/react-headless-auth` do). Turn it off with
+`AUTHSVC_OAUTH_BIND_STATE_TO_BROWSER = False`, and PKCE with
+`AUTHSVC_OAUTH_PKCE = False`.
+
+### Your own OAuth providers (0.3.0)
+
+```python
+auth.register_oauth_provider(
+    'gitea',
+    authorize_url='https://git.example.com/login/oauth/authorize',
+    token_url='https://git.example.com/login/oauth/access_token',
+    userinfo_url='https://git.example.com/login/oauth/userinfo',
+    profile_mapper=lambda info, token: {
+        'email': info['email'], 'email_verified': info.get('email_verified') is True,
+        'first_name': info.get('given_name', ''), 'last_name': info.get('family_name', ''),
+    },
+)
+# Credentials: GITEA_CLIENT_ID / GITEA_CLIENT_SECRET.
+# Routes: GET /api/auth/login/gitea and GET /api/auth/auth/gitea/callback
+```
+
+Accounts are only matched by email when `email_verified` is True.
 
 `'code'` details: the code is an itsdangerous signature over the user id and a
 random jti (dedicated salt, `SECRET_KEY`), valid for `AUTHSVC_OAUTH_CODE_TTL`
@@ -455,34 +517,49 @@ wildcard. Rejections are logged with the origin only.
 
 ## ⬆️ Upgrading from 0.2.x to 0.3.0
 
-Everything is backward compatible for apps using the documented API, with
-these deliberate security behaviour changes:
+Read the "Upgrading from 0.2.x" section of [CHANGELOG.md](CHANGELOG.md): it
+lists every behavior change an app may have to act on (CORS default,
+redirect allowlist, MFA ticket, rate limits, field allowlists, email
+normalization, Microsoft work accounts, banned users' tokens and more).
 
-- OAuth `redirect_uri` is always validated (0.2.x accepted anything when
-  `AUTHSVC_ALLOWED_REDIRECT_ORIGINS` was unset).
-- `/update_user` only writes profile fields (`first_name`, `last_name`,
-  `phone_number`, `date_of_birth`, `profile_picture_url`, `profile_picture`,
-  `bio`, `occupation`, `address`, `city`, `state`, `country`, `zip_code`).
-  Override with `AUTHSVC_USER_UPDATABLE_FIELDS = [...]`. `role_id`,
-  `is_verified`, `provider`, `email` and the like can never be written there;
-  a changed `email` returns `400 USE_CHANGE_EMAIL` (use `/change-email`).
-- `/register` only persists `email`, `password` and the same profile fields
-  from the request body (a `before_signup` hook still sees the whole body and
-  may set any field).
-- Email format is validated on register, profile update and change-email.
-- Password reset tokens are consumed atomically and a reset revokes all of
-  the user's sessions; a password change revokes the user's other sessions.
-- Refresh is refused for deleted or deactivated users; deactivated users
-  cannot log in with OAuth either.
-- Admin checks (admin, RBAC and audit routes) read the user's current role and
-  active flag from the database, so demotions and bans apply immediately.
-  `/api/audit/activity-logs/resource/...` is admin only.
-- Microsoft work/school accounts are only matched by email when the tenant
-  proves domain ownership (`xms_edov` optional claim); personal Microsoft
-  accounts work as before. Opt out with `AUTHSVC_MICROSOFT_TRUST_UNVERIFIED_EMAIL = True`.
-- `RATELIMIT_DEFAULT` is now actually honoured (the limiter used to hard-code
-  50000/day, 5000/hour and ignore it).
-- `requests` is now a declared dependency.
+## 🪪 Who is the current user?
+
+`get_jwt_identity()` still returns the user's email. Since 0.3.0 every token
+also carries the user's `id`, and the package resolves tokens by that id and
+rejects them when the account's email no longer matches (an email change, or
+somebody else registering the freed address). Use the same resolver in your
+own routes:
+
+```python
+from flask_headless_auth import get_current_user
+from flask_jwt_extended import jwt_required, current_user
+
+@app.route('/api/me/summary')
+@jwt_required()
+def summary():
+    user = get_current_user()        # dict (to_dict()), or None
+    model = current_user             # the User model instance
+    return {'email': user['email']}
+```
+
+A `user_lookup_loader` is installed (unless your app registered one, or sets
+`AUTHSVC_USER_LOOKUP_ON_REQUEST = False`), so every `@jwt_required()` route
+answers `401 SESSION_INACTIVE` for deleted, deactivated or re-emailed users,
+and access tokens stop working when their session is revoked
+(`AUTHSVC_REJECT_REVOKED_SESSIONS`, checked with a short per-process cache,
+`AUTHSVC_SESSION_CHECK_CACHE_SECONDS`, default 10).
+
+## ❗ Error responses
+
+Every JSON error from this package has `error` (the same value as before),
+`code` (a stable snake_case machine code, branch on this) and `message`
+(English, safe to show). JWT errors keep flask-jwt-extended's `msg` too.
+
+```json
+{"error": "Invalid email or password", "code": "unauthorized", "message": "Invalid email or password"}
+```
+
+Rate-limited requests get `429 {"error": "rate_limited", "code": "rate_limited", ...}`.
 
 ---
 

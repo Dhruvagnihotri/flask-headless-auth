@@ -1,4 +1,3 @@
-import secrets
 from datetime import datetime, timedelta
 from flask_headless_auth.interfaces import UserDataAccess
 from flask import jsonify, current_app
@@ -107,6 +106,12 @@ class AuthManager:
     def microsoft_callback_authsvc(self):
         return self.oauth_manager.microsoft_callback()
 
+    def custom_oauth_login_authsvc(self, provider):
+        return self.oauth_manager.custom_login(provider)
+
+    def custom_oauth_callback_authsvc(self, provider):
+        return self.oauth_manager.custom_callback(provider)
+
     # Password reset is still a user-related task
     def request_password_reset_authsvc(self, email, redirect_url=None):
         return self.user_manager.request_password_reset(email, redirect_url=redirect_url)
@@ -128,36 +133,61 @@ class AuthManager:
     def start_mfa_challenge(self, user):
         """Create a one-time MFA code for ``user`` and hand it to send_mfa_code.
 
+        Responds ``{mfa_required: true, mfa_ticket, message}``. The client
+        sends the ticket back to /verify-mfa with the code (0.3.0; the legacy
+        ``email`` field still works there).
+
         Before 0.3.0 /login answered "MFA token sent" for mfa_enabled users
         without ever creating or sending a code, so those users could never
         finish logging in.
         """
-        hooks = self.user_manager._get_hooks()
-        if not (hooks and hooks.has_hooks('send_mfa_code')):
+        from flask_headless_auth.managers.mfa import start_challenge, MFANotConfigured
+        try:
+            ticket = start_challenge(self.user_data_access, user)
+        except MFANotConfigured:
             return jsonify({
                 'error': 'MFA delivery not configured. Register a send_mfa_code hook.',
                 'error_code': 'MFA_NOT_CONFIGURED',
+                'code': 'mfa_not_configured',
+                'message': 'Two-factor sign-in is not available right now.',
             }), 501
-
-        ttl = int(current_app.config.get('AUTHSVC_MFA_CODE_TTL', 300))
-        code = f"{secrets.randbelow(10 ** 6):06d}"
-        invalidate = getattr(self.user_data_access, 'invalidate_mfa_tokens', None)
-        if invalidate is not None:
-            invalidate(user['id'])  # one live code per user
-        self.user_data_access.create_mfa_token(
-            user['id'], code, datetime.utcnow() + timedelta(seconds=ttl))
-        hooks.fire('send_mfa_code', user, code)
         return jsonify({
             'message': 'MFA token sent to your registered contact',
             'mfa_required': True,
+            'mfa_ticket': ticket,
         }), 200
 
-    def complete_mfa_challenge(self, email, token):
-        """Verify an MFA code and, on success, issue tokens like /login."""
-        invalid = (jsonify({'error': 'Invalid MFA token'}), 400)
-        if not isinstance(email, str) or not isinstance(token, str) or not email or not token:
+    def complete_mfa_challenge(self, email, token, mfa_ticket=None):
+        """Verify an MFA code and, on success, issue tokens like /login.
+
+        The user is identified by ``mfa_ticket`` when given (0.3.0), else by
+        the legacy ``email`` field.
+        """
+        from flask_headless_auth.managers.mfa import read_mfa_ticket
+        from flask_headless_auth.utils.validation import normalize_email
+        invalid = (jsonify({
+            'error': 'Invalid MFA token',
+            'code': 'invalid_mfa_token',
+            'message': 'The verification code is invalid or has expired.',
+        }), 400)
+        if isinstance(token, (int,)) and not isinstance(token, bool):
+            token = str(token)
+        if not isinstance(token, str) or not token.strip():
             return invalid
-        user = self.user_data_access.find_user_by_email(email)
+
+        if mfa_ticket is not None:
+            user_id = read_mfa_ticket(mfa_ticket)
+            if user_id is None:
+                return jsonify({
+                    'error': 'mfa_ticket_invalid',
+                    'code': 'mfa_ticket_invalid',
+                    'message': 'Your verification session has expired. Please sign in again.',
+                }), 400
+            user = self.user_data_access.get_user_by_id(user_id)
+        else:
+            if not isinstance(email, str) or not email:
+                return invalid
+            user = self.user_data_access.find_user_by_email(normalize_email(email))
         if not user:
             # Same answer as a wrong code: no account enumeration.
             return invalid

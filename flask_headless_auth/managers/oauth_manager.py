@@ -1,16 +1,23 @@
 import base64
 import json
 import logging
+import re
 import time
+from urllib.parse import urlsplit, parse_qs, urlencode
 import requests
-from flask import request, url_for, jsonify, make_response, current_app, g
+from flask import request, url_for, jsonify, make_response, current_app, g, redirect
 from sqlalchemy.exc import IntegrityError, OperationalError
 from flask_headless_auth.oauth.providers import (
-    oauth_clients, is_provider_configured, get_provider_credentials,
+    oauth_clients, is_provider_configured, get_provider_credentials, get_custom_provider,
 )
 from flask_headless_auth.interfaces import UserDataAccess
-from flask_headless_auth.oauth.stateless_handler import StatelessOAuthStateHandler
-from flask_headless_auth.utils.redirect import resolve_redirect_url, append_query_params
+from flask_headless_auth.oauth.stateless_handler import (
+    StatelessOAuthStateHandler, OAuthBindingError, make_pkce_pair,
+)
+from flask_headless_auth.utils.redirect import (
+    resolve_redirect_url, validate_redirect_url, append_query_params,
+)
+from flask_headless_auth.utils.validation import normalize_email
 
 logger = logging.getLogger(__name__)
 
@@ -129,9 +136,15 @@ def _find_or_create_oauth_user(user_data_access, email, user_data):
         return existing, False
 
 
-#: Query keys that carry credentials. Stripped from any redirect URL before the
-#: library appends its own, so a crafted redirect_uri can't smuggle values in.
-URL_CREDENTIAL_KEYS = ('access_token', 'refresh_token', 'oauth_code', 'error')
+#: Query keys that carry credentials or results. Stripped from any redirect URL
+#: before the library appends its own, so a crafted redirect_uri can't smuggle
+#: values in.
+URL_CREDENTIAL_KEYS = ('access_token', 'refresh_token', 'oauth_code', 'error',
+                       'mfa_required', 'mfa_ticket')
+
+#: The React client's popup correlation id (preserved on every redirect).
+OAUTH_NONCE_PARAM = 'oauth_nonce'
+_NONCE_VALUE = re.compile(r'^[A-Za-z0-9_.~+\-]{1,128}$')
 
 # Error codes delivered to the frontend as ``?error=<code>``. All OAuth codes
 # share the ``oauth_`` prefix (apps such as ShuffleTurn key off it).
@@ -141,6 +154,9 @@ ERROR_CANCELLED = 'oauth_cancelled'
 ERROR_FAILED = 'oauth_failed'
 ERROR_EMAIL_UNVERIFIED = 'oauth_email_unverified'
 ERROR_ACCOUNT_DEACTIVATED = 'oauth_account_deactivated'
+ERROR_LINK_DENIED = 'oauth_link_denied'
+ERROR_MFA_UNAVAILABLE = 'oauth_mfa_unavailable'
+ERROR_TOKEN_GENERATION_FAILED = 'oauth_token_generation_failed'
 
 # Personal Microsoft accounts (outlook.com, hotmail.com, ...) all sign in
 # through this fixed tenant; Microsoft verifies their email addresses itself.
@@ -157,6 +173,21 @@ class OAuthCallbackError(Exception):
         self.code = code
 
 
+def _extract_oauth_nonce(url):
+    """The ``oauth_nonce`` value in ``url``'s query or fragment, if well formed."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    for section in (parts.query, parts.fragment):
+        values = parse_qs(section, keep_blank_values=False).get(OAUTH_NONCE_PARAM)
+        if values and _NONCE_VALUE.match(values[0]):
+            return values[0]
+    return None
+
+
 def _resolve_redirect_uri(requested_uri, default_uri):
     """
     CWE-601 (open redirect) guard for the caller-supplied ``redirect_uri`` on
@@ -170,7 +201,20 @@ def _resolve_redirect_uri(requested_uri, default_uri):
     the post-login/frontend URL origin, see utils/redirect.py). Before it was
     warn-only when AUTHSVC_ALLOWED_REDIRECT_ORIGINS was unset. A rejected value
     falls back to ``default_uri`` (server configuration).
+
+    Since 0.3.0 the fallback keeps the rejected URL's ``oauth_nonce``: a popup
+    sign-in from a frontend origin missing from the allowlist used to land on
+    the default URL without its nonce, so the opener never heard back and the
+    popup flow hung forever. Now the popup result still reaches the opener
+    (when the default page runs the OAuth callback handler) and a warning
+    names the rejected origin.
     """
+    if requested_uri and validate_redirect_url(requested_uri) is None:
+        nonce = _extract_oauth_nonce(requested_uri)
+        if nonce and default_uri:
+            return append_query_params(default_uri, {OAUTH_NONCE_PARAM: nonce},
+                                       drop_keys=URL_CREDENTIAL_KEYS)
+        return default_uri
     return resolve_redirect_url(requested_uri, default_uri)
 
 
@@ -197,7 +241,7 @@ def build_error_redirect(url, code):
     return response
 
 
-def _get_callback_uri(blueprint_name, endpoint_name):
+def _get_callback_uri(blueprint_name, endpoint_name, **values):
     """
     Generate OAuth callback URI with proper HTTPS scheme detection.
 
@@ -210,8 +254,33 @@ def _get_callback_uri(blueprint_name, endpoint_name):
     return url_for(
         f'{blueprint_name}.{endpoint_name}',
         _external=True,
-        _scheme='https' if is_secure else 'http'
+        _scheme='https' if is_secure else 'http',
+        **values
     )
+
+
+def _default_role_id_for_oauth():
+    """Role for accounts created by OAuth: AUTHSVC_DEFAULT_ROLE_ID when the app
+    set it, else 2 (the pre-0.3.0 hard-coded value, kept for compatibility)."""
+    if 'AUTHSVC_DEFAULT_ROLE_ID' in current_app.config:
+        return current_app.config.get('AUTHSVC_DEFAULT_ROLE_ID')
+    return 2
+
+
+def _get_hooks():
+    try:
+        authsvc = current_app.extensions.get('authsvc')
+        return getattr(authsvc, 'hooks', None)
+    except Exception:
+        return None
+
+
+def _get_audit_manager():
+    try:
+        authsvc = current_app.extensions.get('authsvc')
+        return getattr(authsvc, 'audit_manager', None)
+    except Exception:
+        return None
 
 
 def _fire_hook(hook_name, *args, **kwargs):
@@ -296,19 +365,29 @@ class OAuthManager:
 
     def _login_error_response(self, frontend_redirect_uri, code, status, message):
         if is_api_request() or not frontend_redirect_uri:
-            return jsonify({'error': code, 'message': message}), status
+            return jsonify({'error': code, 'code': code, 'message': message}), status
         return build_error_redirect(frontend_redirect_uri, code)
+
+    @staticmethod
+    def _binding_cookie_path():
+        """Path covering both /login/<p> and /auth/<p>/callback of this blueprint."""
+        path = request.path.rsplit('/login/', 1)[0]
+        return path or '/'
 
     def _login(self, provider):
         frontend_redirect_uri = _resolve_redirect_uri(
             request.args.get('redirect_uri'), self._default_redirect())
 
+        custom = get_custom_provider(provider)
         client = None
         if is_provider_configured(current_app, provider):
-            try:
-                client = oauth_clients.create_client(provider)
-            except Exception as exc:
-                logger.warning(f"[StatelessOAuth] Could not create {provider} client: {exc}")
+            if custom is not None:
+                client = custom
+            else:
+                try:
+                    client = oauth_clients.create_client(provider)
+                except Exception as exc:
+                    logger.warning(f"[StatelessOAuth] Could not create {provider} client: {exc}")
         if client is None:
             logger.info(f"[StatelessOAuth] {provider} login requested but provider is not configured")
             return self._login_error_response(
@@ -316,8 +395,12 @@ class OAuthManager:
                 'This sign-in provider is currently unavailable.')
 
         try:
-            _, callback_endpoint = self._PROVIDER_ENDPOINTS[provider]
-            backend_callback_uri = _get_callback_uri(self.blueprint_name, callback_endpoint)
+            if custom is not None:
+                backend_callback_uri = _get_callback_uri(
+                    self.blueprint_name, 'custom_oauth_callback_authsvc', provider=provider)
+            else:
+                _, callback_endpoint = self._PROVIDER_ENDPOINTS[provider]
+                backend_callback_uri = _get_callback_uri(self.blueprint_name, callback_endpoint)
 
             # Every query param except redirect_uri is passed through the
             # OAuth round trip (promo codes, referral ids, ...).
@@ -332,8 +415,34 @@ class OAuthManager:
                 custom_data=custom_data if custom_data else None
             )
 
+            use_pkce = bool(current_app.config.get('AUTHSVC_OAUTH_PKCE', True)) and (
+                custom is None or custom.pkce)
+            bind = bool(current_app.config.get('AUTHSVC_OAUTH_BIND_STATE_TO_BROWSER', True))
+            verifier, challenge = make_pkce_pair() if use_pkce else (None, None)
+            pkce_params = ({'code_challenge': challenge, 'code_challenge_method': 'S256'}
+                           if challenge else {})
+
             logger.info(f"[StatelessOAuth] {provider} login initiated, callback={backend_callback_uri}")
-            return client.authorize_redirect(redirect_uri=backend_callback_uri, state=state)
+            if custom is not None:
+                client_id, _ = get_provider_credentials(current_app, provider)
+                params = {
+                    'response_type': 'code',
+                    'client_id': client_id,
+                    'redirect_uri': backend_callback_uri,
+                    'scope': ' '.join(custom.scopes),
+                    'state': state,
+                }
+                params.update(custom.extra_authorize_params)
+                params.update(pkce_params)
+                separator = '&' if '?' in custom.authorize_url else '?'
+                response = redirect(f"{custom.authorize_url}{separator}{urlencode(params)}")
+            else:
+                response = client.authorize_redirect(
+                    redirect_uri=backend_callback_uri, state=state, **pkce_params)
+            if bind or verifier:
+                self.stateless_handler.set_browser_binding(
+                    response, state, code_verifier=verifier, path=self._binding_cookie_path())
+            return response
         except Exception as exc:
             logger.error(f"Error in {provider}_login: {exc}")
             return self._login_error_response(
@@ -345,6 +454,9 @@ class OAuthManager:
 
     def microsoft_login(self):
         return self._login('microsoft')
+
+    def custom_login(self, provider):
+        return self._login(provider)
 
     # ------------------------------------------------------------------
     # Callback (provider redirects back here)
@@ -383,12 +495,26 @@ class OAuthManager:
                     ERROR_CANCELLED if provider_error == 'access_denied' else ERROR_FAILED,
                     f"provider returned error={provider_error!r}")
 
+            # Login CSRF guard: the state must come back to the browser that
+            # started the flow (cookie set by /login/<provider>).
+            bind_required = bool(current_app.config.get('AUTHSVC_OAUTH_BIND_STATE_TO_BROWSER', True))
+            try:
+                cookie_name, verifier = self.stateless_handler.check_browser_binding(
+                    state_data, request.cookies, required=bind_required)
+            except OAuthBindingError as exc:
+                raise OAuthCallbackError(ERROR_STATE_INVALID, str(exc))
+            g._authsvc_oauth_binding_cookie = (cookie_name, self._callback_cookie_path(provider))
+            g._authsvc_pkce_verifier = verifier
+
             code = request.args.get('code')
             if not code:
                 raise OAuthCallbackError(ERROR_FAILED, "No authorization code in callback")
 
             custom_data = state_data.get('custom_data', {})
             email, new_user_data = fetch_identity(code)
+            email = normalize_email(email)
+            new_user_data = dict(new_user_data)
+            new_user_data['email'] = email
 
             create_attempted = {"value": False}
 
@@ -421,19 +547,27 @@ class OAuthManager:
                 raise OAuthCallbackError(ERROR_ACCOUNT_DEACTIVATED,
                                          f"deactivated account {user.get('id')} tried OAuth login")
 
+            if not is_new_user:
+                user = self._link_existing_account(user, provider, new_user_data)
+
             # Store OAuth identity in Flask g UNCONDITIONALLY (not only when
             # custom_data is present) so apps' after_request hooks (welcome
             # email, signup analytics, promo grants) see every OAuth login.
-            g.oauth_user_email = email
+            # The stored email is the account's own (as stored in the DB), so
+            # an app's exact-match lookup by it keeps working for rows older
+            # versions stored with mixed case.
+            g.oauth_user_email = user.get('email') or email
             g.oauth_custom_data = custom_data
             g.oauth_is_new_user = is_new_user
             if custom_data:
                 logger.info(f"[StatelessOAuth] Stored custom data for {'new' if is_new_user else 'existing'} user {email}: {list(custom_data.keys())}")
 
-            # on_oauth_login fires for RETURNING users only, so a first OAuth
-            # sign-in isn't counted as both a signup and a login. It is a
-            # transform hook: returning a dict replaces the user dict.
-            if not is_new_user:
+            if is_new_user:
+                _fire_hook('on_user_created', user, provider)
+            else:
+                # on_oauth_login fires for RETURNING users only, so a first
+                # OAuth sign-in isn't counted as both a signup and a login. It
+                # is a transform hook: returning a dict replaces the user dict.
                 modified = _fire_hook('on_oauth_login', user, provider, default_return=user)
                 if isinstance(modified, dict):
                     user = modified
@@ -455,19 +589,85 @@ class OAuthManager:
                 logger.exception(f"Error in {provider}_callback: {exc}")
             return {'error': code, 'redirect_uri': redirect_uri}, 500
 
+    @staticmethod
+    def _callback_cookie_path(provider):
+        path = request.path.rsplit(f'/auth/{provider}/callback', 1)[0]
+        return path or '/'
+
+    def _link_existing_account(self, user, provider, profile):
+        """An OAuth login matched an existing account by email. Decide safely.
+
+        * ``before_oauth_link(user, provider, profile)`` can refuse when the
+          account came from somewhere else (password signup, another
+          provider) or is unverified.
+        * An UNVERIFIED account is claimed by the OAuth identity, since the
+          provider just proved this person controls the email and the account
+          owner never did. If it had a password, that password is removed and
+          every session is revoked (whoever created it, possibly an attacker
+          who pre-registered the victim's email, loses access), then
+          ``on_oauth_account_takeover(user, provider)`` fires. The account is
+          marked verified either way.
+        """
+        account_provider = user.get('provider') or 'local'
+        verified = bool(user.get('is_verified'))
+        hooks = _get_hooks()
+        if (not verified or account_provider != provider) and hooks and hooks.has_hooks('before_oauth_link'):
+            try:
+                allowed = hooks.fire_predicate('before_oauth_link', user, provider, dict(profile))
+            except Exception as exc:
+                logger.info(f"[StatelessOAuth] before_oauth_link refused ({exc})")
+                allowed = False
+            if not allowed:
+                raise OAuthCallbackError(
+                    ERROR_LINK_DENIED, f"before_oauth_link refused linking {provider} to user {user.get('id')}")
+
+        if verified:
+            return user
+
+        full = self.user_data_access.find_user_by_email(user['email'], include_password_hash=True) or {}
+        had_password = bool(full.get('password_hash'))
+        updates = {'is_verified': True}
+        if had_password:
+            updates['password_hash'] = None
+        self.user_data_access.update_user(user['id'], updates)
+
+        if had_password:
+            audit_mgr = _get_audit_manager()
+            if audit_mgr is not None:
+                audit_mgr.revoke_all_user_sessions(user['id'], reason='oauth_account_takeover')
+                audit_mgr.log_event(
+                    action='user.oauth_account_takeover', user_id=user['id'],
+                    metadata={'provider': provider})
+            logger.warning(
+                f"[StatelessOAuth] {provider} login claimed unverified password account "
+                f"{user['id']}: password removed, sessions revoked")
+        refreshed = self.user_data_access.get_user_by_id(user['id']) or dict(user, is_verified=True)
+        if had_password:
+            _fire_hook('on_oauth_account_takeover', refreshed, provider)
+        return refreshed
+
+    @staticmethod
+    def _pkce_verifier():
+        return getattr(g, '_authsvc_pkce_verifier', None)
+
     def _fetch_google_identity(self, code):
         client_id, client_secret = get_provider_credentials(current_app, 'google')
-        token_response = requests.post('https://oauth2.googleapis.com/token', data={
+        token_request = {
             'code': code,
             'client_id': client_id,
             'client_secret': client_secret,
             'redirect_uri': _get_callback_uri(self.blueprint_name, 'google_callback_authsvc'),
             'grant_type': 'authorization_code'
-        }, timeout=_HTTP_TIMEOUT_SECONDS)
+        }
+        if self._pkce_verifier():
+            token_request['code_verifier'] = self._pkce_verifier()
+        token_response = requests.post('https://oauth2.googleapis.com/token', data=token_request,
+                                       timeout=_HTTP_TIMEOUT_SECONDS)
         if token_response.status_code != 200:
             raise ValueError(f"Token exchange failed: HTTP {token_response.status_code} {token_response.text[:300]}")
 
-        access_token = token_response.json().get('access_token')
+        token_json = token_response.json()
+        access_token = token_json.get('access_token')
         userinfo_response = requests.get(
             'https://www.googleapis.com/oauth2/v2/userinfo',
             headers={'Authorization': f'Bearer {access_token}'},
@@ -480,27 +680,59 @@ class OAuthManager:
         email = user_info.get('email')
         if not email:
             raise ValueError("Google user info has no email")
-        if user_info.get('verified_email') is False:
-            raise OAuthCallbackError(ERROR_EMAIL_UNVERIFIED, "Google reports the email as unverified")
+        if not self._google_email_verified(user_info, token_json.get('id_token'), client_id, email):
+            raise OAuthCallbackError(ERROR_EMAIL_UNVERIFIED, "Google does not report the email as verified")
 
         return email, {
             'email': email,
             'provider': 'google',
-            'role_id': 2,
+            'role_id': _default_role_id_for_oauth(),
             'first_name': user_info.get('given_name', ''),
             'last_name': user_info.get('family_name', ''),
             'is_verified': True
         }
 
+    @staticmethod
+    def _google_email_verified(user_info, id_token, client_id, email):
+        """True only when Google says the email is verified.
+
+        The v2 userinfo ``verified_email`` flag decides when present. When it
+        is missing (0.2.x treated that as verified), fall back to the
+        ``email_verified`` claim of the id_token that came straight from
+        Google's token endpoint over TLS (OIDC Core 3.1.3.7 allows skipping
+        signature validation for that channel); its ``aud`` must be this
+        client and its email must match. Anything else counts as unverified.
+        """
+        flag = user_info.get('verified_email')
+        if flag is not None:
+            return flag is True or flag in ('true', 'True')
+        if not id_token:
+            return False
+        try:
+            import jwt as pyjwt
+            claims = pyjwt.decode(id_token, options={'verify_signature': False})
+        except Exception:
+            return False
+        aud = claims.get('aud')
+        aud_ok = aud == client_id or (isinstance(aud, list) and client_id in aud)
+        iss_ok = claims.get('iss') in ('https://accounts.google.com', 'accounts.google.com')
+        verified = claims.get('email_verified')
+        return bool(aud_ok and iss_ok and (verified is True or verified == 'true')
+                    and normalize_email(claims.get('email')) == normalize_email(email))
+
     def _fetch_microsoft_identity(self, code):
         client_id, client_secret = get_provider_credentials(current_app, 'microsoft')
-        token_response = requests.post('https://login.microsoftonline.com/common/oauth2/v2.0/token', data={
+        token_request = {
             'code': code,
             'client_id': client_id,
             'client_secret': client_secret,
             'redirect_uri': _get_callback_uri(self.blueprint_name, 'microsoft_callback_authsvc'),
             'grant_type': 'authorization_code'
-        }, timeout=_HTTP_TIMEOUT_SECONDS)
+        }
+        if self._pkce_verifier():
+            token_request['code_verifier'] = self._pkce_verifier()
+        token_response = requests.post('https://login.microsoftonline.com/common/oauth2/v2.0/token',
+                                       data=token_request, timeout=_HTTP_TIMEOUT_SECONDS)
         if token_response.status_code != 200:
             raise ValueError(f"Token exchange failed: HTTP {token_response.status_code} {token_response.text[:300]}")
 
@@ -529,7 +761,58 @@ class OAuthManager:
         return email, {
             'email': email,
             'provider': 'microsoft',
-            'role_id': 2,
+            'role_id': _default_role_id_for_oauth(),
+            'first_name': claims.get('given_name', '') or '',
+            'last_name': claims.get('family_name', '') or '',
+            # Only trusted (verified) emails get this far.
+            'is_verified': True,
+        }
+
+    def _fetch_custom_identity(self, provider_name, code):
+        provider = get_custom_provider(provider_name)
+        if provider is None:
+            raise OAuthCallbackError(ERROR_PROVIDER_NOT_CONFIGURED)
+        client_id, client_secret = get_provider_credentials(current_app, provider_name)
+        token_request = {
+            'code': code,
+            'client_id': client_id,
+            'client_secret': client_secret,
+            'redirect_uri': _get_callback_uri(
+                self.blueprint_name, 'custom_oauth_callback_authsvc', provider=provider_name),
+            'grant_type': 'authorization_code',
+        }
+        if self._pkce_verifier():
+            token_request['code_verifier'] = self._pkce_verifier()
+        token_response = requests.post(provider.token_url, data=token_request,
+                                       headers={'Accept': 'application/json'},
+                                       timeout=_HTTP_TIMEOUT_SECONDS)
+        if token_response.status_code != 200:
+            raise ValueError(f"Token exchange failed: HTTP {token_response.status_code} {token_response.text[:300]}")
+        token_json = token_response.json()
+        userinfo = {}
+        if provider.userinfo_url:
+            userinfo_response = requests.get(
+                provider.userinfo_url,
+                headers={'Authorization': f"Bearer {token_json.get('access_token')}",
+                         'Accept': 'application/json'},
+                timeout=_HTTP_TIMEOUT_SECONDS)
+            if userinfo_response.status_code != 200:
+                raise ValueError(f"Failed to fetch user info: HTTP {userinfo_response.status_code}")
+            userinfo = userinfo_response.json()
+        profile = provider.profile_mapper(userinfo, token_json) or {}
+        email = profile.get('email')
+        if not email:
+            raise ValueError(f"{provider_name} profile has no email")
+        if profile.get('email_verified') is not True:
+            raise OAuthCallbackError(ERROR_EMAIL_UNVERIFIED,
+                                     f"{provider_name} does not report the email as verified")
+        return email, {
+            'email': email,
+            'provider': provider_name,
+            'role_id': _default_role_id_for_oauth(),
+            'first_name': profile.get('first_name') or '',
+            'last_name': profile.get('last_name') or '',
+            'is_verified': True,
         }
 
     def google_callback(self):
@@ -537,3 +820,6 @@ class OAuthManager:
 
     def microsoft_callback(self):
         return self._callback('microsoft', self._fetch_microsoft_identity)
+
+    def custom_callback(self, provider):
+        return self._callback(provider, lambda code: self._fetch_custom_identity(provider, code))

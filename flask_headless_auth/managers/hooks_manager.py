@@ -45,6 +45,9 @@ Available hooks:
     before_mfa_verify   (user, token)        -> None | raise ValueError
     after_mfa_verify    (user)               -> None
     on_oauth_login      (user, provider)     -> user (can modify)
+    before_oauth_link   (user, provider, profile) -> False to refuse | raise ValueError
+    on_oauth_account_takeover(user, provider) -> None
+    on_user_created     (user, method)       -> None
     before_role_assign  (user_id, role_id)   -> None | raise ValueError
     after_role_assign   (user_id, role_id)   -> None
     before_email_change (user, new_email)    -> None | raise ValueError
@@ -60,6 +63,25 @@ Available hooks:
 
     on_oauth_login fires for returning OAuth users only (not on the first,
     account-creating sign-in). A returned dict replaces the user dict.
+
+    before_signup may also RETURN a dict: its keys are applied on top of the
+    request body and are always kept (they are server decisions, not client
+    input). Keys the hook assigns on the dict it receives are kept too.
+
+    before_oauth_link fires when an OAuth login resolves to an EXISTING account
+    that was created by another method (a password signup or a different
+    provider) or is not yet email-verified. Return False (or raise ValueError)
+    to refuse the sign-in; the browser gets ?error=oauth_link_denied.
+
+    on_oauth_account_takeover fires after an OAuth login claimed an existing
+    UNVERIFIED password account: the password was removed, every session was
+    revoked and the account was marked verified (the provider proved the
+    email belongs to the person signing in).
+
+    on_user_created fires once for every new account, whatever created it:
+    method is 'password' for /register and the provider name ('google',
+    'microsoft', ...) for OAuth. after_signup keeps its old meaning (local
+    /register only).
 """
 
 import logging
@@ -91,12 +113,19 @@ class HooksManager:
         'before_role_assign',
         'before_email_change',
         'before_account_delete',
+        'before_oauth_link',
     })
 
     # Hook that returns modified data
     TRANSFORM_HOOKS = frozenset({
         'custom_access_token',
         'on_oauth_login',
+        'before_signup',
+    })
+
+    # Hooks whose callbacks vote: any callback returning False means "no".
+    PREDICATE_HOOKS = frozenset({
+        'before_oauth_link',
     })
 
     # Email hooks: the app sends the actual emails.
@@ -123,6 +152,8 @@ class HooksManager:
         'before_password_change', 'after_password_change',
         'before_mfa_verify', 'after_mfa_verify',
         'on_oauth_login',
+        'before_oauth_link', 'on_oauth_account_takeover',
+        'on_user_created',
         'before_role_assign', 'after_role_assign',
         'before_email_change', 'after_email_change',
         'before_account_delete', 'after_account_delete',
@@ -192,6 +223,24 @@ class HooksManager:
                     )
 
         return result if is_transform else None
+
+    def fire_predicate(self, hook_name, *args, **kwargs):
+        """Run a voting hook. False if any callback returned False.
+
+        Exceptions propagate for blocking hooks (callers treat them as a no).
+        Returns True when no callback is registered.
+        """
+        allowed = True
+        for fn in self._hooks.get(hook_name, []):
+            try:
+                if fn(*args, **kwargs) is False:
+                    allowed = False
+            except Exception as exc:
+                if hook_name in self.BLOCKING_HOOKS:
+                    raise
+                logger.warning(
+                    f"Auth hook '{hook_name}' ({fn.__name__}) failed (non-fatal): {exc}")
+        return allowed
 
     def has_hooks(self, hook_name):
         """Check if any callbacks are registered for a hook."""

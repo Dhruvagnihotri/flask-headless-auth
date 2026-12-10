@@ -177,10 +177,18 @@ Register a new user.
 ```
 
 **Features:**
-- Auto-login after registration
+- Auto-login after registration (the response carries `expires_in` and
+  `access_token_expires_at` like `/login`)
 - Email verification token sent automatically
 - Configurable: require email verification before login
-- Fires hooks: `before_signup`, `after_signup`
+- The email is stored stripped and lowercased (0.3.0)
+- Only `email`, `password` and allowlisted fields are persisted: the profile
+  fields, `AUTHSVC_USER_EXTRA_UPDATABLE_FIELDS` and `AUTHSVC_SIGNUP_EXTRA_FIELDS`.
+  Other keys are dropped and listed in a warning log line. A `before_signup`
+  hook may set any field, by assigning it on the dict it receives or by
+  returning a dict of overrides.
+- Fires hooks: `before_signup`, `after_signup`, `on_user_created(user, 'password')`
+- Rate limited per IP: `AUTHSVC_RATE_LIMIT_REGISTER`
 
 ---
 
@@ -207,12 +215,28 @@ Login with email and password.
     "permissions": ["users.view", "users.edit"]
   },
   "access_token": "eyJ0eXAi...",
-  "refresh_token": "eyJ0eXAi..."
+  "refresh_token": "eyJ0eXAi...",
+  "expires_in": 900,
+  "access_token_expires_at": 1796944800
 }
 ```
 
+`expires_in` (seconds) and `access_token_expires_at` (unix seconds) describe
+the access token and are present in every delivery mode, cookies_only
+included, so cookie clients can refresh proactively (0.3.0). Both are `null`
+when access tokens never expire.
+
+**MFA users** get `200 {"mfa_required": true, "mfa_ticket": "...", "message": "..."}`
+instead of tokens; finish with `POST /api/auth/verify-mfa`.
+
 **Features:**
-- Brute-force protection (configurable max attempts)
+- Brute-force protection: failed logins are counted per client IP
+  (`AUTHSVC_MAX_LOGIN_ATTEMPTS`, default 5) and per account
+  (`AUTHSVC_MAX_LOGIN_ATTEMPTS_PER_ACCOUNT`, default 10) within
+  `AUTHSVC_LOGIN_ATTEMPT_WINDOW` minutes, plus a per-IP route limit
+  (`AUTHSVC_RATE_LIMIT_LOGIN`). Apply `ProxyFix` behind a proxy.
+- Email matched case-insensitively; unknown emails cost the same time as a
+  wrong password
 - Account status validation (`is_active`, `is_verified`)
 - Creates session with device fingerprinting
 - Updates `last_login_at`
@@ -242,8 +266,11 @@ Cookie: access_token_cookie=...
 ```
 
 **Features:**
-- Blacklists JWT token
-- Revokes current session
+- Blacklists the access token AND the refresh token sent with the request
+  (refresh cookie, or `{"refresh_token": "..."}` in the JSON body), so the
+  refresh token is dead even without session tracking (0.3.0)
+- Revokes current session (its access tokens stop working everywhere within
+  `AUTHSVC_SESSION_CHECK_CACHE_SECONDS`)
 - Clears cookies
 - Audit logging
 
@@ -258,15 +285,45 @@ Refresh access token using refresh token.
 ```json
 {
   "access_token": "eyJ0eXAi...",
-  "refresh_token": "eyJ0eXAi..."  // new refresh token
+  "refresh_token": "eyJ0eXAi...",  // new refresh token
+  "expires_in": 900,
+  "access_token_expires_at": 1796944800
 }
 ```
 
+**Errors:** `401 {"error_code": "SESSION_INACTIVE", "code": "session_inactive", ...}`
+(cookies cleared) when the user is gone or deactivated, the account's email
+changed since the token was issued, the session belongs to another user, or
+the session was revoked, idle too long or past `AUTHSVC_SESSION_TIMEOUT_MINUTES`.
+
 **Features:**
+- The user is resolved by the token's `id` claim (legacy tokens: by email)
+- Enforces the hard session timeout (`expires_at`) as well as the inactivity timeout
 - Validates inactivity timeout
 - Updates session `last_activity`
 - Issues new token pair
 - Checks session is still active
+
+---
+
+#### **POST /api/auth/verify-mfa**
+Second step for `mfa_enabled` users (after `/login`, an OAuth callback or
+`/oauth/exchange` answered `mfa_required`).
+
+**Request:**
+```json
+{"mfa_ticket": "<from the first step>", "code": "123456"}
+```
+The code is also accepted as `token` or `mfa_token`. Older clients may send
+`email` instead of `mfa_ticket`.
+
+**Response (200):** same as `/login` (tokens, cookies per delivery mode,
+`expires_in`, `access_token_expires_at`).
+
+**Errors:** `400 invalid_mfa_token` (wrong or expired code; after
+`AUTHSVC_MFA_MAX_ATTEMPTS` failures every outstanding code is destroyed),
+`400 mfa_ticket_invalid` (forged or older than `AUTHSVC_MFA_TICKET_TTL`),
+`403` deactivated, `429` (`AUTHSVC_RATE_LIMIT_VERIFY_MFA`).
 
 ---
 
@@ -471,6 +528,9 @@ Public. Which providers are usable (client id and secret configured and
 {"providers": {"google": true, "microsoft": false}, "enabled": ["google"]}
 ```
 
+Providers registered with `auth.register_oauth_provider(...)` are listed too
+and served by `GET /api/auth/login/<name>` and `GET /api/auth/auth/<name>/callback`.
+
 ---
 
 #### **GET /api/auth/login/google** and **GET /api/auth/login/microsoft**
@@ -482,10 +542,15 @@ Initiate the OAuth flow.
   + origin of `POST_LOGIN_REDIRECT_URL`/`FRONTEND_URL`); a rejected value falls
   back to `POST_LOGIN_REDIRECT_URL`. Its path and query (e.g. `oauth_nonce`) are
   returned verbatim.
+  Since 0.3.0 a rejected value keeps its `oauth_nonce` on the fallback URL.
 - Any other query parameter is carried through the round trip and exposed to
   the app as `g.oauth_custom_data` in the callback request.
 
-**Response:** 302 to the provider. If the provider is not configured:
+**Response:** 302 to the provider, with a PKCE S256 `code_challenge`
+(`AUTHSVC_OAUTH_PKCE`), and a `Set-Cookie: authsvc_oauth_<hash>=...; HttpOnly;
+SameSite=Lax; Path=<auth prefix>` that binds the state to this browser
+(`AUTHSVC_OAUTH_BIND_STATE_TO_BROWSER`). Start the flow with a top-level
+navigation or a popup, not an XHR. If the provider is not configured:
 - fetch/XHR request (`X-Requested-With: XMLHttpRequest`, `Sec-Fetch-Mode` other
   than `navigate`, or an `Accept` that doesn't prefer HTML):
   `503 {"error": "oauth_provider_not_configured", "message": "..."}`
@@ -513,13 +578,30 @@ When tokens go in the URL:
 - `'fragment'`: `?<original query>#access_token=...&refresh_token=...`
 - `'code'`: `?...&oauth_code=<code>`; no tokens anywhere in the URL
 
+**MFA users:** no tokens and no cookies. The redirect carries
+`mfa_required=1&mfa_ticket=...` (fragment for the `'fragment'` transport,
+query otherwise); with `'code'` the one-time code is issued as usual and
+`/oauth/exchange` returns the ticket.
+
 **Failure:** 302 to the frontend URL with `?error=<code>` (existing query kept):
-`oauth_provider_not_configured`, `oauth_state_invalid`, `oauth_cancelled`
+`oauth_provider_not_configured`, `oauth_state_invalid` (bad or expired state,
+or the browser-binding cookie is missing or for another flow), `oauth_cancelled`
 (user denied consent), `oauth_failed`, `oauth_email_unverified`,
-`oauth_account_deactivated`, `token_generation_failed`.
+`oauth_account_deactivated`, `oauth_link_denied` (a `before_oauth_link` hook
+refused), `oauth_mfa_unavailable` (MFA user, no `send_mfa_code` hook),
+`oauth_token_generation_failed` (was `token_generation_failed` before 0.3.0).
+
+Existing accounts: when the provider's verified email matches an account
+that is NOT verified, the OAuth identity claims it: its password is removed,
+all its sessions are revoked, it is marked verified and
+`on_oauth_account_takeover(user, provider)` fires. `before_oauth_link(user,
+provider, profile)` runs first for unverified accounts and accounts created by
+another method; returning False refuses the sign-in.
 
 The `on_oauth_login(user, provider)` hook fires for returning users (not on
 the account-creating first sign-in); a returned dict replaces the user.
+`on_user_created(user, provider)` fires for the first sign-in.
+`g.oauth_user_email` is the account's stored email.
 
 ---
 
@@ -530,12 +612,16 @@ Trade a one-time code from the `'code'` transport for tokens.
 
 **Response:** identical to `POST /api/auth/login` (same delivery rules, session
 creation, `user.oauth_login` audit event). Errors:
-- `400 {"error": "invalid_or_expired_code"}`: bad signature, expired
-  (`AUTHSVC_OAUTH_CODE_TTL`, default 60s), malformed, or already used. A code
-  is single use even under concurrent requests across workers.
-- `403 {"error": "account_deactivated"}`: the user was deactivated in between.
+- `400 {"error": "invalid_or_expired_code", "code": "invalid_or_expired_code", "message": "..."}`:
+  bad signature, expired (`AUTHSVC_OAUTH_CODE_TTL`, default 60s), malformed,
+  or already used. A code is single use even under concurrent requests across workers.
+- `403 {"error": "account_deactivated", ...}`: the user was deactivated in between.
 
-CSRF and rate limiting are the same as `/login`.
+For an MFA user it answers `200 {"mfa_required": true, "mfa_ticket": "..."}`.
+
+Rate limited per IP by `AUTHSVC_RATE_LIMIT_OAUTH_EXCHANGE` (default 30 per
+minute). Burned codes are purged opportunistically (every
+`AUTHSVC_OAUTH_CODE_PURGE_INTERVAL` seconds) and by `auth.purge_expired_oauth_codes()`.
 
 **Migration from URL tokens:** upgrade the frontend to
 `@headlesskits/react-headless-auth` 1.3.0, then set
@@ -2597,12 +2683,30 @@ app.config['AUTHSVC_SESSION_INACTIVITY_TIMEOUT'] = 30
 
 **Security Settings:**
 ```python
-# Brute Force Protection
+# Brute Force Protection (failed logins per IP and, since 0.3.0, per account)
 app.config['AUTHSVC_MAX_LOGIN_ATTEMPTS'] = 5
+app.config['AUTHSVC_MAX_LOGIN_ATTEMPTS_PER_ACCOUNT'] = 10   # None/0 disables
 app.config['AUTHSVC_LOGIN_ATTEMPT_WINDOW'] = 30  # minutes
+# Behind a proxy: app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
-# CORS
+# Per-route limits (Flask-Limiter syntax, per client IP; None/'' disables one)
+app.config['AUTHSVC_RATE_LIMIT_LOGIN'] = '20 per minute; 200 per hour'
+app.config['AUTHSVC_RATE_LIMIT_REGISTER'] = '10 per minute; 100 per hour'
+app.config['AUTHSVC_RATE_LIMIT_VERIFY_MFA'] = '10 per minute; 50 per hour'
+app.config['AUTHSVC_RATE_LIMIT_OAUTH_EXCHANGE'] = '30 per minute'
+app.config['AUTHSVC_RATE_LIMIT_PASSWORD_RESET'] = '5 per minute; 30 per hour'
+app.config['AUTHSVC_PASSWORD_RESET_COOLDOWN_SECONDS'] = 60   # per recipient
+
+# Per-request token checks (0.3.0)
+app.config['AUTHSVC_USER_LOOKUP_ON_REQUEST'] = True      # 401 for deleted/banned/re-emailed users
+app.config['AUTHSVC_REJECT_REVOKED_SESSIONS'] = True     # access tokens die with their session
+app.config['AUTHSVC_SESSION_CHECK_CACHE_SECONDS'] = 10
+
+# CORS. Default (None): derived from the redirect allowlist, POST_LOGIN_REDIRECT_URL
+# and FRONTEND_URL, with credentials. '*' is served without credentials.
 app.config['AUTHSVC_CORS_ORIGINS'] = ['http://localhost:3000', 'https://myapp.com']
+app.config['AUTHSVC_CORS_EXTRA_ALLOW_HEADERS'] = []
+app.config['AUTHSVC_CORS_EXPOSE_HEADERS'] = ['Authorization', 'Content-Type', 'X-Request-ID']
 
 # CSRF
 app.config['WTF_CSRF_ENABLED'] = False  # Usually disabled for APIs
@@ -2671,12 +2775,24 @@ app.config['AUTHSVC_OAUTH_CODE_TTL'] = 60          # seconds
 # Microsoft work/school accounts: trust the (unverified) email claim anyway
 app.config['AUTHSVC_MICROSOFT_TRUST_UNVERIFIED_EMAIL'] = False
 
+# Login CSRF guard and PKCE for OAuth (0.3.0)
+app.config['AUTHSVC_OAUTH_BIND_STATE_TO_BROWSER'] = True
+app.config['AUTHSVC_OAUTH_PKCE'] = True
+app.config['AUTHSVC_OAUTH_CODE_PURGE_INTERVAL'] = 600   # seconds; 0 disables
+
+# Role for new accounts. Unset (default): local signups None, OAuth signups 2.
+app.config['AUTHSVC_DEFAULT_ROLE_ID'] = 2
+
 # Profile fields /update_user may write (default: the built-in profile fields)
 app.config['AUTHSVC_USER_UPDATABLE_FIELDS'] = ['first_name', 'last_name', 'phone_number']
+# Add your own columns without replacing the built-in list (0.3.0)
+app.config['AUTHSVC_USER_EXTRA_UPDATABLE_FIELDS'] = ['company_name']   # register + update
+app.config['AUTHSVC_SIGNUP_EXTRA_FIELDS'] = ['referral_code']          # register only
 
 # MFA one-time codes (sent by your send_mfa_code hook)
 app.config['AUTHSVC_MFA_CODE_TTL'] = 300
 app.config['AUTHSVC_MFA_MAX_ATTEMPTS'] = 5
+app.config['AUTHSVC_MFA_TICKET_TTL'] = 300
 ```
 
 **Cache Settings:**
@@ -3694,12 +3810,24 @@ from flask_headless_auth import FlaskHeadlessAuth
 
 auth = FlaskHeadlessAuth(app, db)
 
-# Custom access token claims
+# Custom access token claims. Reserved claims (id, role, session_id, type,
+# jti, sub, exp, iat, nbf, fresh, csrf, iss, aud) cannot be changed here
+# since 0.3.0; attempts are logged and ignored.
 @auth.hook('custom_access_token')
 def add_custom_claims(user, claims):
     claims['company_id'] = user.company_id
     claims['subscription_tier'] = user.subscription_tier
     return claims
+
+# Refuse OAuth sign-ins into accounts created some other way (0.3.0)
+@auth.hook('before_oauth_link')
+def only_same_provider(user, provider, profile):
+    return user.get('provider') == provider
+
+# Every new account, password or OAuth (0.3.0)
+@auth.hook('on_user_created')
+def created(user, method):          # method: 'password', 'google', 'microsoft', ...
+    analytics.track('signup', user_id=user['id'], method=method)
 
 # Validate company email domain on signup
 @auth.hook('before_signup')

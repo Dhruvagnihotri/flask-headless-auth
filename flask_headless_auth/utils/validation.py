@@ -22,6 +22,20 @@ EMAIL_PATTERN = re.compile(
 MAX_EMAIL_LENGTH = 254
 
 
+def normalize_email(email):
+    """Canonical form used for storage and lookup: stripped and lowercased.
+
+    Non-strings are returned unchanged so callers' own type checks still see
+    them. Since 0.3.0 every entry point (register, login, password reset,
+    MFA, OAuth, change-email) normalizes before touching the database, and
+    ``find_user_by_email`` matches case-insensitively so rows stored with
+    mixed case by older versions keep working.
+    """
+    if isinstance(email, str):
+        return email.strip().lower()
+    return email
+
+
 def is_valid_email_format(email) -> bool:
     """Single source of truth for email-format validation (register, profile
     update and change-email all use it, so they can't drift apart)."""

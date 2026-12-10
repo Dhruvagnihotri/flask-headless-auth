@@ -47,6 +47,8 @@ def _int_arg(name, default, maximum=None):
 
 def create_audit_blueprint(audit_manager, blueprint_name='authsvc_audit'):
     bp = Blueprint(blueprint_name, __name__)
+    from flask_headless_auth.utils.errors import install_error_contract
+    install_error_contract(bp)
 
     # ==================================================================
     # AUDIT LOGS

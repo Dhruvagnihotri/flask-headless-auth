@@ -23,6 +23,8 @@ Single use is enforced by burning the jti on first redemption:
 
 import logging
 import secrets
+import time
+from datetime import datetime, timedelta
 
 from flask import current_app
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -121,3 +123,47 @@ def redeem_oauth_code(code, user_data_access, cache=None):
         logger.warning(f"OAuth code reuse rejected for user {uid}")
         return None
     return uid
+
+
+#: Monotonic time of this process's last purge (opportunistic cleanup).
+_last_purge = {'at': None}
+
+
+def purge_expired_codes(user_data_access):
+    """Delete burned OAuth codes older than their TTL (plus a minute).
+
+    Each redeemed code leaves one ``oauth_code:<jti>`` row in the token
+    blacklist table; once the code itself has expired that row protects
+    nothing. Returns the number of rows deleted (0 for data-access objects
+    without ``purge_blacklist_entries``).
+    """
+    purge = getattr(user_data_access, 'purge_blacklist_entries', None)
+    if purge is None:
+        return 0
+    cutoff = datetime.utcnow() - timedelta(seconds=get_code_ttl() + 60)
+    deleted = purge(BURN_PREFIX, cutoff)
+    if deleted:
+        logger.info(f"Purged {deleted} expired one-time OAuth code(s)")
+    return deleted
+
+
+def maybe_purge_expired_codes(user_data_access):
+    """Run purge_expired_codes at most every AUTHSVC_OAUTH_CODE_PURGE_INTERVAL
+    seconds per process. Never raises."""
+    try:
+        interval = int(current_app.config.get('AUTHSVC_OAUTH_CODE_PURGE_INTERVAL', 600) or 0)
+    except (TypeError, ValueError):
+        interval = 600
+    if interval <= 0:
+        return 0
+    now = time.monotonic()
+    last = _last_purge['at']
+    if last is not None and now - last < interval:
+        return 0
+    _last_purge['at'] = now
+    try:
+        return purge_expired_codes(user_data_access)
+    except Exception as exc:
+        logger.warning(f"OAuth code purge failed (non-fatal): {exc}")
+        _rollback(user_data_access)
+        return 0

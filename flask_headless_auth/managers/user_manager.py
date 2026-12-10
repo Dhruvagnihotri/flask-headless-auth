@@ -4,7 +4,9 @@ from sqlalchemy.exc import IntegrityError
 import uuid
 import logging
 from flask_headless_auth.interfaces import UserDataAccess
-from flask_headless_auth.utils.validation import EMAIL_PATTERN, is_valid_email_format  # noqa: F401 (re-exported)
+from flask_headless_auth.utils.validation import (  # noqa: F401 (EMAIL_PATTERN re-exported)
+    EMAIL_PATTERN, is_valid_email_format, normalize_email,
+)
 from flask_headless_auth.utils.redirect import validate_redirect_url
 
 logger = logging.getLogger(__name__)
@@ -29,10 +31,77 @@ NEVER_USER_UPDATABLE_FIELDS = frozenset({
 })
 
 
+def _config_field_set(key):
+    value = current_app.config.get(key)
+    if not value:
+        return set()
+    if isinstance(value, str):
+        return {f.strip() for f in value.split(',') if f.strip()}
+    return {f for f in value if isinstance(f, str)}
+
+
 def _user_updatable_fields():
+    """Fields a user may write about themselves (/update_user and /register).
+
+    AUTHSVC_USER_UPDATABLE_FIELDS replaces the built-in list;
+    AUTHSVC_USER_EXTRA_UPDATABLE_FIELDS (0.3.0) adds to whichever list is in
+    effect. NEVER_USER_UPDATABLE_FIELDS always wins.
+    """
     configured = current_app.config.get('AUTHSVC_USER_UPDATABLE_FIELDS')
     fields = set(configured) if configured else set(DEFAULT_USER_UPDATABLE_FIELDS)
+    fields |= _config_field_set('AUTHSVC_USER_EXTRA_UPDATABLE_FIELDS')
     return fields - NEVER_USER_UPDATABLE_FIELDS
+
+
+def _signup_fields():
+    """Fields a client may send to /register (besides email/password)."""
+    return (_user_updatable_fields() | _config_field_set('AUTHSVC_SIGNUP_EXTRA_FIELDS')) \
+        - NEVER_USER_UPDATABLE_FIELDS
+
+
+#: Keys that are request plumbing, not user columns; never warned about.
+_NON_FIELD_KEYS = frozenset({'password', 'current_password', 'confirm_password',
+                             'password_confirmation', 'email', 'redirect_url'})
+
+
+def _warn_ignored_fields(route, keys):
+    ignored = sorted(k for k in keys if k not in _NON_FIELD_KEYS)
+    if ignored:
+        logger.warning(
+            "%s ignored fields not in the client-writable allowlist: %s. If these are your "
+            "own User columns, add them to AUTHSVC_USER_EXTRA_UPDATABLE_FIELDS (or "
+            "AUTHSVC_SIGNUP_EXTRA_FIELDS for signup only), or set them in a hook.",
+            route, ignored)
+
+
+class _TrackingDict(dict):
+    """A dict that remembers which keys were assigned (for before_signup)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.assigned = set()
+
+    def __setitem__(self, key, value):
+        self.assigned.add(key)
+        super().__setitem__(key, value)
+
+    def update(self, *args, **kwargs):
+        other = dict(*args, **kwargs)
+        self.assigned.update(other.keys())
+        super().update(other)
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self.assigned.add(key)
+        return super().setdefault(key, default)
+
+
+def _default_signup_role_id():
+    """Local signups: AUTHSVC_DEFAULT_ROLE_ID when the app set it, else None
+    (the pre-0.3.0 behavior)."""
+    if 'AUTHSVC_DEFAULT_ROLE_ID' in current_app.config:
+        return current_app.config.get('AUTHSVC_DEFAULT_ROLE_ID')
+    return None
 
 
 def _get_audit_manager():
@@ -104,43 +173,64 @@ class UserManager:
         if not isinstance(user_data.get('password'), str):
             return jsonify({'error': 'Email and password are required'}), 400
 
+        user_data = dict(user_data)
+        if isinstance(user_data.get('email'), str):
+            user_data['email'] = normalize_email(user_data['email'])
         if not is_valid_email_format(user_data['email']):
             return jsonify({'error': 'Invalid email format'}), 400
 
         # --- before_signup hook (Supabase parity) ---
         # Allows apps to validate/reject signups (e.g., domain restriction).
-        # The hook sees the full request body and may add/override fields.
-        client_data = dict(user_data)
-        user_data = dict(user_data)
+        # The hook sees the full request body and may add/override fields,
+        # either by assigning keys on the dict it receives or by returning a
+        # dict of overrides.
+        client_keys = set(user_data)
+        user_data = _TrackingDict(user_data)
         hooks = self._get_hooks()
+        overrides = None
         if hooks and hooks.has_hooks('before_signup'):
             try:
-                hooks.fire('before_signup', user_data)
+                returned = hooks.fire('before_signup', user_data)
             except ValueError as exc:
                 return jsonify({'error': str(exc)}), 400
+            if isinstance(returned, dict) and returned is not user_data:
+                overrides = dict(returned)
 
         # Clients must not choose their own privileges or verification state
         # at signup. create_user() maps arbitrary keys onto model columns, so
         # before 0.3.0 a POST /register body could set role_id (e.g. the admin
         # role), provider, or any app-specific column (quota, plan, tenant).
-        # Keep client-sent keys only if they're profile fields; keep anything
-        # a before_signup hook added or changed (server-side decision).
-        allowed_signup_keys = {'email', 'password'} | _user_updatable_fields()
-        user_data = {
+        # Keep client-sent keys only if they're allowlisted signup fields;
+        # keep anything a before_signup hook assigned or returned (a
+        # server-side decision). 0.3.0 tracks hook writes explicitly; the old
+        # identity check (`is not`) dropped a hook's value whenever it equalled
+        # the client's (small ints and interned strings are the same object).
+        allowed_signup_keys = {'email', 'password'} | _signup_fields()
+        server_keys = set(user_data.assigned) | set(overrides or ())
+        kept = {
             k: v for k, v in user_data.items()
-            if k in allowed_signup_keys or k not in client_data or client_data[k] is not v
+            if k in allowed_signup_keys or k in server_keys or k not in client_keys
         }
+        if overrides:
+            kept.update(overrides)
+        _warn_ignored_fields('/register', set(user_data) - set(kept))
+        user_data = kept
+        if isinstance(user_data.get('email'), str):
+            user_data['email'] = normalize_email(user_data['email'])
         if not is_valid_email_format(user_data.get('email')):
             return jsonify({'error': 'Invalid email format'}), 400
+        if not isinstance(user_data.get('password'), str) or not user_data.get('password'):
+            return jsonify({'error': 'Email and password are required'}), 400
 
         existing_user = self.user_data_access.find_user_by_email(user_data['email'])
         if existing_user:
             return jsonify({'error': 'Email is already registered'}), 400
 
         user_data['password_hash'] = self.user_data_access.set_password(user_data.pop('password'))
-        # Local signups have always been created with role_id=None (OAuth
-        # signups get 2); a before_signup hook may still choose one.
-        user_data.setdefault('role_id', None)
+        # Local signups default to role_id=None (OAuth signups to 2) unless
+        # the app sets AUTHSVC_DEFAULT_ROLE_ID; a before_signup hook may still
+        # choose one.
+        user_data.setdefault('role_id', _default_signup_role_id())
         user_data['is_verified'] = False  # Add verification flag
 
         logger.debug(f"Creating user with email: {user_data.get('email')}")
@@ -201,6 +291,10 @@ class UserManager:
         # --- after_signup hook (Supabase parity) ---
         if hooks and hooks.has_hooks('after_signup'):
             hooks.fire('after_signup', new_user)
+
+        # --- on_user_created: every new account, local or OAuth ---
+        if hooks and hooks.has_hooks('on_user_created'):
+            hooks.fire('on_user_created', new_user, 'password')
 
         # Return both success message and user data for auto-login
         result = {
@@ -387,6 +481,7 @@ class UserManager:
                     update_data[k] = v.strip() if v else None
                 else:
                     update_data[k] = v
+        _warn_ignored_fields('/update_user', set(user_data) - set(update_data))
 
         # Inject password_hash after filter (it's protected from user input but allowed here)
         if new_password_hash:
@@ -443,24 +538,37 @@ class UserManager:
             except ValueError as exc:
                 return {'error': str(exc), 'status': 400}
 
+        user_data = {**user_data, 'email': normalize_email(user_data.get('email'))}
+
         # --- Brute-force protection (Supabase parity) ---
-        # Check if too many failed attempts before even verifying password
+        # Counted per client IP (AUTHSVC_MAX_LOGIN_ATTEMPTS) AND, since 0.3.0,
+        # per account (AUTHSVC_MAX_LOGIN_ATTEMPTS_PER_ACCOUNT), so rotating
+        # IPs can't guess one account's password indefinitely. Behind a proxy
+        # remote_addr is the proxy unless the app applies ProxyFix.
         audit_mgr = _get_audit_manager()
         max_attempts = current_app.config.get('AUTHSVC_MAX_LOGIN_ATTEMPTS', 5)
+        max_account_attempts = current_app.config.get('AUTHSVC_MAX_LOGIN_ATTEMPTS_PER_ACCOUNT', 10)
         attempt_window = current_app.config.get('AUTHSVC_LOGIN_ATTEMPT_WINDOW', 30)
 
-        if audit_mgr and max_attempts:
+        # Include password_hash for authentication
+        user = (self.user_data_access.find_user_by_email(user_data.get('email'), include_password_hash=True)
+                if user_data.get('email') else None)
+
+        if audit_mgr and (max_attempts or max_account_attempts):
             ip_address = None
             try:
                 ip_address = request.remote_addr
             except Exception:
                 pass
 
-            failed_count = audit_mgr.get_failed_login_count(
-                ip_address=ip_address,
-                window_minutes=attempt_window,
-            )
-            if failed_count >= max_attempts:
+            limited = False
+            if max_attempts:
+                limited = audit_mgr.get_failed_login_count(
+                    ip_address=ip_address, window_minutes=attempt_window) >= max_attempts
+            if not limited and max_account_attempts and user:
+                limited = audit_mgr.get_failed_login_count(
+                    user_id=user['id'], window_minutes=attempt_window) >= max_account_attempts
+            if limited:
                 self._log_auth_event(
                     action='user.login_failed',
                     success=False,
@@ -470,15 +578,21 @@ class UserManager:
                 remaining_minutes = attempt_window
                 return {
                     'error': f'Too many login attempts. Try again in {remaining_minutes} minutes.',
+                    'error_code': 'TOO_MANY_ATTEMPTS',
                     'status': 429,
                     'retry_after_minutes': remaining_minutes,
                 }
 
-        # Include password_hash for authentication
-        user = (self.user_data_access.find_user_by_email(user_data.get('email'), include_password_hash=True)
-                if user_data.get('email') else None)
+        if user:
+            password_ok = self.user_data_access.verify_password(
+                user.get('password_hash'), user_data.get('password'))
+            if not user.get('password_hash'):
+                # OAuth-only account: same work as a real check (timing).
+                self._dummy_password_check(user_data.get('password'))
+        else:
+            password_ok = self._dummy_password_check(user_data.get('password'))
 
-        if not user or not self.user_data_access.verify_password(user.get('password_hash'), user_data.get('password')):
+        if not user or not password_ok:
             # --- Automatic audit: log failed login attempt ---
             self._log_auth_event(
                 action='user.login_failed',
@@ -529,6 +643,15 @@ class UserManager:
             'require_verification': require_verification
         }
 
+    def _dummy_password_check(self, password):
+        dummy = getattr(self.user_data_access, 'dummy_password_check', None)
+        if dummy is not None:
+            try:
+                dummy(password)
+            except Exception:
+                pass
+        return False
+
     def request_password_reset(self, email, redirect_url=None):
         # CWE-601: redirect_url is client supplied. Validate it against the
         # redirect allowlist BEFORE the hook sees it; a rejected value becomes
@@ -541,10 +664,27 @@ class UserManager:
 
         if not isinstance(email, str) or not email:
             return jsonify({'message': 'If an account exists, a reset link has been sent.'}), 200
-        user = self.user_data_access.find_user_by_email(email)
+        user = self.user_data_access.find_user_by_email(normalize_email(email))
         if not user:
             # Return same message to prevent email enumeration
             return jsonify({'message': 'If an account exists, a reset link has been sent.'}), 200
+
+        # Per-recipient cooldown (0.3.0): the route rate limit is per client
+        # IP, so without this anyone could mail-bomb one address from many
+        # IPs. Same answer either way (no enumeration).
+        try:
+            cooldown = int(current_app.config.get('AUTHSVC_PASSWORD_RESET_COOLDOWN_SECONDS', 60) or 0)
+        except (TypeError, ValueError):
+            cooldown = 60
+        latest = getattr(self.user_data_access, 'latest_password_reset_requested_at', None)
+        if cooldown > 0 and latest is not None:
+            try:
+                last = latest(user['id'])
+            except Exception:
+                last = None
+            if last is not None and datetime.utcnow() - last < timedelta(seconds=cooldown):
+                logger.info(f"Password reset for user {user['id']} skipped (cooldown {cooldown}s)")
+                return jsonify({'message': 'If an account exists, a reset link has been sent.'}), 200
 
         token = uuid.uuid4().hex
         expires_at = datetime.utcnow() + timedelta(hours=1)
@@ -645,6 +785,16 @@ class UserManager:
         must be valid and unused. On success the account is marked
         unverified and a fresh verification email is dispatched via the
         send_verification_email hook (if registered).
+
+        Since 0.3.0 every session of the user is revoked (the route then
+        issues fresh tokens on a new session and blacklists the tokens of the
+        request), so no token minted for the old address stays usable.
+
+        Known limitation (deferred): the new address becomes the login email
+        immediately, before it is verified; storing it as "pending" until
+        confirmation needs a schema change. The OAuth takeover rule (an OAuth
+        login for an unverified account removes its password and sessions)
+        stops the pre-claimed-address attack that this would otherwise allow.
         """
         if not new_email or not str(new_email).strip():
             return jsonify({'error': 'New email is required'}), 400
@@ -658,7 +808,7 @@ class UserManager:
         if not auth_user:
             return jsonify({'error': 'User not found'}), 404
 
-        if new_email == current_email.lower():
+        if new_email == normalize_email(current_email):
             return jsonify({'error': 'New email must be different from your current email'}), 400
 
         if self.user_data_access.find_user_by_email(new_email):
@@ -699,6 +849,10 @@ class UserManager:
             self.user_data_access.db.session.rollback()
             return jsonify({'error': 'Email is already in use'}), 400
         self.user_data_access.log_user_activity(user_id, "Email address changed")
+
+        audit_mgr = _get_audit_manager()
+        if audit_mgr:
+            audit_mgr.revoke_all_user_sessions(user_id, reason='email_change')
 
         self._log_auth_event(
             action='user.email_change',

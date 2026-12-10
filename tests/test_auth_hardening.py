@@ -382,8 +382,10 @@ def test_demoted_or_banned_admin_loses_access_immediately(app, client):
     role_id = _make_admin(app, "boss@example.com")
     access = login(client, email="boss@example.com").get_json()["access_token"]
     set_user(app, email="boss@example.com", is_active=False)
-    assert client.get("/api/admin/users", headers=auth(access)).status_code == 403
-    assert client.get("/api/rbac/roles", headers=auth(access)).status_code == 403
+    # 0.3.0: a banned user's access token is rejected outright (401 from the
+    # user_lookup_loader) before any admin check runs; 0.2.x answered 403.
+    assert client.get("/api/admin/users", headers=auth(access)).status_code == 401
+    assert client.get("/api/rbac/roles", headers=auth(access)).status_code == 401
     assert role_id
 
 

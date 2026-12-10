@@ -158,6 +158,70 @@ class AuditManager:
         self.UserSession = user_session_model
         self.ActivityLog = activity_log_model
         self._db_session = db_session
+        # session_id -> (dead: bool, checked_at: float). Per process; see
+        # is_session_revoked().
+        self._session_state = {}
+
+    # ------------------------------------------------------------------
+    # Per-request session liveness (used by the JWT blocklist loader)
+    # ------------------------------------------------------------------
+
+    _SESSION_STATE_MAX_ENTRIES = 20000
+
+    def _remember_session_state(self, session_id, dead):
+        import time as _time
+        if len(self._session_state) >= self._SESSION_STATE_MAX_ENTRIES:
+            self._session_state.clear()
+        self._session_state[session_id] = (dead, _time.monotonic())
+
+    def is_session_revoked(self, session_id):
+        """True if the session row exists and is revoked or past expires_at.
+
+        Called for every JWT-protected request that carries a ``session_id``
+        claim, so the answer is cached in-process: a "dead" answer forever
+        (revocation is permanent), an "alive" answer for
+        ``AUTHSVC_SESSION_CHECK_CACHE_SECONDS`` (default 10). A session revoked
+        by another worker therefore stops working within that many seconds.
+        Revocations made by this process take effect immediately.
+
+        A missing row (audit tables disabled, or a session insert that failed)
+        counts as alive, so this never locks anybody out by accident. Any DB
+        error also counts as alive (fail open, same as the blacklist check).
+        """
+        if not session_id or self.UserSession is None:
+            return False
+        import time as _time
+        try:
+            ttl = float(current_app.config.get('AUTHSVC_SESSION_CHECK_CACHE_SECONDS', 10) or 0)
+        except (TypeError, ValueError):
+            ttl = 10.0
+        state = self._session_state.get(session_id)
+        if state is not None:
+            dead, checked_at = state
+            if dead or (ttl > 0 and _time.monotonic() - checked_at < ttl):
+                return dead
+        try:
+            row = self.UserSession.query.filter_by(session_id=session_id).first()
+        except Exception as exc:
+            logger.warning(f'Session liveness check failed (treating as alive): {exc}')
+            try:
+                self.db.session.rollback()
+            except Exception:
+                pass
+            return False
+        dead = False
+        if row is not None:
+            expires_at = getattr(row, 'expires_at', None)
+            dead = bool(getattr(row, 'revoked', False)) or (
+                expires_at is not None and expires_at < datetime.utcnow())
+        self._remember_session_state(session_id, dead)
+        return dead
+
+    def _mark_sessions_dead(self, sessions):
+        for s in sessions:
+            sid = getattr(s, 'session_id', None)
+            if sid:
+                self._remember_session_state(sid, True)
 
     @property
     def db(self):
@@ -244,7 +308,14 @@ class AuditManager:
 
     def get_failed_login_count(self, user_id=None, ip_address=None,
                                window_minutes=30):
-        """Count recent failed logins (for brute-force detection)."""
+        """Count recent failed logins (for brute-force detection).
+
+        Pass ``ip_address`` to count per client IP, ``user_id`` to count per
+        account (0.3.0 login checks both). Note that ``request.remote_addr``
+        is the proxy's address behind a load balancer unless the app applies
+        ``werkzeug.middleware.proxy_fix.ProxyFix``; without it every user
+        shares one IP bucket.
+        """
         cutoff = datetime.utcnow() - timedelta(minutes=window_minutes)
         q = self.AuditLog.query.filter(
             self.AuditLog.action == AuditActions.USER_LOGIN_FAILED,
@@ -341,7 +412,7 @@ class AuditManager:
                 pass
             return str(uuid.uuid4())  # return a UUID anyway so the JWT is valid
 
-    def touch_session(self, jti, session_id=None, issued_at=None):
+    def touch_session(self, jti, session_id=None, issued_at=None, user_id=None):
         """
         Update last_activity on token refresh.
 
@@ -397,10 +468,18 @@ class AuditManager:
         The fallback therefore also accepts ``iat >= last_activity - grace``.
         It still falls through to the same inactivity-cutoff check.
 
+        user_id: the user the refresh is for. A session row that belongs to a
+        different user is treated as not found (0.3.0: a refresh token must
+        never extend somebody else's session).
+
+        Since 0.3.0 the hard ``AUTHSVC_SESSION_TIMEOUT_MINUTES`` limit
+        (``expires_at``) is enforced here too, not only by the periodic
+        cleanup job: an expired session is revoked and the refresh rejected.
+
         Returns:
             True  -- session is alive, refresh should proceed.
-            False -- session was idle too long (or not found), refresh
-                     should be rejected.
+            False -- session was idle too long, expired, belongs to another
+                     user, or was not found; refresh should be rejected.
         """
         try:
             session = self.UserSession.query.filter_by(jti=jti, revoked=False).first()
@@ -436,7 +515,30 @@ class AuditManager:
             if not session:
                 return False
 
+            if user_id is not None and session.user_id is not None \
+                    and str(session.user_id) != str(user_id):
+                logger.warning(
+                    f'Refresh rejected: session {session.session_id} belongs to user '
+                    f'{session.user_id}, token is for user {user_id}')
+                return False
+
             now = datetime.utcnow()
+
+            # --- Hard session timeout (AUTHSVC_SESSION_TIMEOUT_MINUTES) ---
+            if session.expires_at is not None and session.expires_at < now:
+                session.is_active = False
+                session.revoked = True
+                session.revoked_at = now
+                session.revoke_reason = 'session_expired'
+                self.db.session.commit()
+                self._mark_sessions_dead([session])
+                self.log_event(
+                    action='session.expired',
+                    user_id=session.user_id,
+                    session_id=session.session_id,
+                    metadata={'reason': 'session_expired'},
+                )
+                return False
 
             # --- Inactivity timeout enforcement (Supabase Pro parity) ---
             try:
@@ -454,6 +556,7 @@ class AuditManager:
                         session.revoked_at = now
                         session.revoke_reason = 'inactivity_timeout'
                         self.db.session.commit()
+                        self._mark_sessions_dead([session])
 
                         self.log_event(
                             action='session.expired',
@@ -509,6 +612,7 @@ class AuditManager:
                 session.revoked_at = datetime.utcnow()
                 session.revoke_reason = reason
                 self.db.session.commit()
+                self._mark_sessions_dead([session])
         except Exception as exc:
             logger.warning(f'Session revoke failed (non-fatal): {exc}')
             try:
@@ -568,6 +672,7 @@ class AuditManager:
 
             if revoked_count:
                 self.db.session.commit()
+                self._mark_sessions_dead([s for s in active_sessions if s.revoked])
                 logger.debug(
                     f'Auto-cleaned {revoked_count} stale sessions for user {user_id}')
 
@@ -613,6 +718,7 @@ class AuditManager:
                 s.revoked_at = now
                 s.revoke_reason = reason
             self.db.session.commit()
+            self._mark_sessions_dead(sessions)
             return len(sessions)
         except Exception as exc:
             logger.warning(f'Bulk session revoke failed: {exc}')

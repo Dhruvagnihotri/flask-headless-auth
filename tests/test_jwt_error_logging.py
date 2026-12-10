@@ -51,7 +51,11 @@ def test_expired_access_token_response_matches_default(app, caplog):
             resp = c.get("/api/auth/check-auth", headers={"Authorization": f"Bearer {token}"})
 
     assert resp.status_code == 401
-    assert resp.get_json() == {"msg": "Token has expired"}
+    body = resp.get_json()
+    # 0.3.0 adds the package-wide error keys; the default "msg" is unchanged.
+    assert body["msg"] == "Token has expired"
+    assert body["code"] == "token_expired" and body["error"] == "token_expired"
+    assert body["message"] == "Token has expired"
 
     records = [r for r in caplog.records if "JWT expired" in r.message]
     assert len(records) == 1
@@ -69,7 +73,11 @@ def test_expired_refresh_token_logs_at_warning(app, caplog):
             resp = c.post("/api/auth/token/refresh", headers={"Authorization": f"Bearer {token}"})
 
     assert resp.status_code == 401
-    assert resp.get_json() == {"msg": "Token has expired"}
+    body = resp.get_json()
+    # 0.3.0 adds the package-wide error keys; the default "msg" is unchanged.
+    assert body["msg"] == "Token has expired"
+    assert body["code"] == "token_expired" and body["error"] == "token_expired"
+    assert body["message"] == "Token has expired"
 
     records = [r for r in caplog.records if "JWT expired" in r.message]
     assert len(records) == 1

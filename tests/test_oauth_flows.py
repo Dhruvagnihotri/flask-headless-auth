@@ -45,7 +45,17 @@ def fake_identity(monkeypatch):
     return identity
 
 
-def google_callback(client, state, **headers):
+def bind_state(client, state, code_verifier=None):
+    """Give ``client`` the browser-binding cookie /login/google would have set."""
+    with client.application.test_request_context():
+        name, value = StatelessOAuthStateHandler().browser_binding_for(state, code_verifier)
+    client.set_cookie(name, value, path="/api/auth")
+    return name
+
+
+def google_callback(client, state, bind=True, **headers):
+    if bind:
+        bind_state(client, state)
     return client.get(f"/api/auth/auth/google/callback?state={quote(state)}&code=abc",
                       headers=headers)
 
@@ -123,10 +133,14 @@ def test_unconfigured_callback_redirects_instead_of_500():
 
 def _fake_google_client(monkeypatch):
     class Client:
-        def authorize_redirect(self, redirect_uri, state):
+        calls = []
+
+        def authorize_redirect(self, redirect_uri, state, **kwargs):
+            Client.calls.append(kwargs)
             return redirect(f"https://accounts.example/auth?state={quote(state)}")
 
     monkeypatch.setattr(oauth_clients, "create_client", lambda name: Client())
+    return Client
 
 
 @pytest.mark.parametrize("requested,expected", [
@@ -292,14 +306,16 @@ def test_code_transport_never_puts_tokens_in_the_url_and_exchange_works(fake_ide
     # Single use.
     again = client.post("/api/auth/oauth/exchange", json={"code": code})
     assert again.status_code == 400
-    assert again.get_json() == {"error": "invalid_or_expired_code"}
+    assert again.get_json()["error"] == "invalid_or_expired_code"
+    assert again.get_json()["code"] == "invalid_or_expired_code"
 
 
 def test_code_exchange_sets_cookies_for_browsers_in_dual_mode(fake_identity):
     app = oauth_app(AUTHSVC_TOKEN_DELIVERY="dual", AUTHSVC_OAUTH_TOKEN_TRANSPORT="code")
     client = app.test_client()
     resp = google_callback(client, make_state(app), **{"User-Agent": BROWSER_UA})
-    assert not resp.headers.getlist("Set-Cookie")
+    # Only the single-use browser-binding cookie is cleared; no auth cookies.
+    assert all(c.startswith("authsvc_oauth_") for c in resp.headers.getlist("Set-Cookie"))
     code = query_of(resp.headers["Location"])["oauth_code"][0]
     ex = client.post("/api/auth/oauth/exchange", json={"code": code}, headers={"User-Agent": BROWSER_UA})
     cookies = " ".join(ex.headers.getlist("Set-Cookie"))
@@ -320,7 +336,9 @@ def test_exchange_rejects_garbage(code):
     app = oauth_app(AUTHSVC_OAUTH_TOKEN_TRANSPORT="code")
     resp = app.test_client().post("/api/auth/oauth/exchange", json={"code": code})
     assert resp.status_code == 400
-    assert resp.get_json() == {"error": "invalid_or_expired_code"}
+    assert resp.get_json()["error"] == "invalid_or_expired_code"
+    assert resp.get_json()["code"] == "invalid_or_expired_code"
+    assert resp.get_json()["message"]
 
 
 def test_exchange_rejects_tampered_and_foreign_salt_codes():
@@ -383,7 +401,8 @@ def test_token_generation_failure_error_redirect_handles_existing_query(fake_ide
     monkeypatch.setattr(TokenManager, "generate_token_authsvc", fail)
     app = oauth_app(AUTHSVC_TOKEN_DELIVERY="body_only")
     loc = google_callback(app.test_client(), make_state(app)).headers["Location"]
-    assert loc == CALLBACK_URL + "&error=token_generation_failed"
+    # 0.3.0: renamed from token_generation_failed to share the oauth_ prefix.
+    assert loc == CALLBACK_URL + "&error=oauth_token_generation_failed"
 
 
 def test_invalid_transport_fails_fast_at_init():

@@ -67,8 +67,12 @@ from .managers.hooks_manager import HooksManager
 
 # Export utilities
 from .utils.redirect import validate_redirect_url, get_allowed_redirect_origins
-from .utils.validation import is_valid_email_format
+from .utils.validation import is_valid_email_format, normalize_email
+from .utils.errors import error_response
 from .oauth.providers import get_provider_status
+
+# Identity (0.3.0): the user behind the current request's JWT
+from .identity import get_current_user, resolve_user_from_claims
 
 # Export db for convenience
 from .extensions import db
@@ -106,7 +110,13 @@ __all__ = [
     # Hooks
     'HooksManager',
     
+    # Identity
+    'get_current_user',
+    'resolve_user_from_claims',
+
     # Utilities
+    'normalize_email',
+    'error_response',
     'validate_redirect_url',
     'get_allowed_redirect_origins',
     'is_valid_email_format',
