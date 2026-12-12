@@ -4,7 +4,7 @@ All notable changes to `flask-headless-auth`. Versions follow semver; while
 the major version is 0, a minor bump (0.2 to 0.3) may change behavior, and
 those changes are listed under "Upgrading".
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-12)
 
 A security hardening release. Most changes are invisible to apps that use the
 documented API, but several defaults got stricter. Read "Upgrading from 0.2.x"
