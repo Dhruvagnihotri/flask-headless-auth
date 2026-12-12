@@ -628,9 +628,17 @@ class AuthSvc:
             if isinstance(default_limits, (list, tuple)):
                 app.config['RATELIMIT_DEFAULT'] = '; '.join(
                     str(v).strip() for v in default_limits if str(v).strip())
-            self.limiter = get_limiter()
-            
-            if 'limiter' not in app.extensions:
+            existing = app.extensions.get('limiter')
+            if existing:
+                if isinstance(existing, (set, list, tuple)):
+                    self.limiter = next(
+                        (lim for lim in existing if getattr(lim, 'initialized', True)),
+                        None,
+                    ) or next(iter(existing), None)
+                else:
+                    self.limiter = existing
+            else:
+                self.limiter = get_limiter()
                 self.limiter.init_app(app)
     
     #: Headers every frontend of this package sends.
@@ -642,7 +650,9 @@ class AuthSvc:
 
         configured = app.config.get('AUTHSVC_CORS_ORIGINS')
         if isinstance(configured, str):
-            configured = [o.strip() for o in configured.split(',') if o.strip()]
+            # Treat empty/whitespace string (common from getenv defaults) as unset
+            # so derived origins are used instead of turning CORS off.
+            configured = [o.strip() for o in configured.split(',') if o.strip()] if configured.strip() else None
         elif configured is not None:
             try:
                 configured = [o.strip() for o in configured if isinstance(o, str) and o.strip()]
@@ -761,7 +771,8 @@ class AuthSvc:
             if not any(name in request.cookies for name in cookie_names):
                 return None
             path = request.path or '/'
-            if any(path.startswith(p) for p in _as_list(app.config.get('AUTHSVC_CSRF_EXEMPT_PATHS'))):
+            exempt_paths = _as_list(app.config.get('AUTHSVC_CSRF_EXEMPT_PATHS'))
+            if any(path == p or path.startswith(p.rstrip('/') + '/') for p in exempt_paths):
                 return None
 
             origin = request.headers.get('Origin')
@@ -773,11 +784,16 @@ class AuthSvc:
             origin = (origin or '').strip().rstrip('/')
 
             if origin and origin != 'null':
-                if urlsplit(origin).netloc.lower() == (request.host or '').lower():
+                origin_lower = origin.lower()
+                parsed_origin = urlsplit(origin_lower)
+                if (
+                    parsed_origin.scheme == (request.scheme or '').lower()
+                    and parsed_origin.netloc == (request.host or '').lower()
+                ):
                     return None
-                trusted = {o.rstrip('/') for o in (self.cors_origins or []) if o != '*'}
-                trusted.update(o.rstrip('/') for o in _as_list(app.config.get('AUTHSVC_CSRF_TRUSTED_ORIGINS')))
-                if origin in trusted:
+                trusted = {o.rstrip('/').lower() for o in (self.cors_origins or []) if o != '*'}
+                trusted.update(o.rstrip('/').lower() for o in _as_list(app.config.get('AUTHSVC_CSRF_TRUSTED_ORIGINS')))
+                if origin_lower in trusted:
                     return None
 
             logger.warning(

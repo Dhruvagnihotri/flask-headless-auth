@@ -104,3 +104,28 @@ def test_guard_can_be_disabled_or_path_exempted():
     client2 = _signed_in(app2)
     assert client2.post("/api/app/danger", headers={"Origin": "https://evil.example"}).status_code == 200
     assert calls == [1] and calls2 == [1]
+
+
+def test_csrf_case_insensitive_trusted_same_host_scheme_and_exempt_boundary():
+    app, calls = _app(
+        AUTHSVC_CSRF_TRUSTED_ORIGINS=["HTTPS://Admin.Example.com"],
+        AUTHSVC_CSRF_EXEMPT_PATHS=["/api/hook"],
+    )
+
+    @app.route("/api/hook", methods=["POST"])
+    def hook():
+        calls.append("hook")
+        return jsonify(ok=True)
+
+    @app.route("/api/hook-admin", methods=["POST"])
+    def hook_admin():
+        calls.append("hook-admin")
+        return jsonify(ok=True)
+
+    client = _signed_in(app)
+    assert client.post("/api/app/danger", headers={"Origin": "https://admin.example.com"}).status_code == 200
+    assert client.post("/api/app/danger", base_url="https://localhost",
+                       headers={"Origin": "http://localhost"}).status_code == 403
+    assert client.post("/api/hook", headers={"Origin": "https://mail.example.com"}).status_code == 200
+    assert client.post("/api/hook-admin", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert calls == [1, "hook"]

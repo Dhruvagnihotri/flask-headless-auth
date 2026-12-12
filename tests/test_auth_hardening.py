@@ -418,7 +418,7 @@ def test_ratelimit_default_config_is_honoured(monkeypatch):
 def test_version_is_single_sourced():
     from importlib.metadata import version
     import flask_headless_auth
-    assert flask_headless_auth.__version__ == "0.3.0"
+    assert flask_headless_auth.__version__ == "0.3.1"
     assert version("flask-headless-auth") == flask_headless_auth.__version__
 
 
@@ -451,3 +451,104 @@ def test_logout_is_enforced_even_with_a_per_process_cache():
         jti = decode_token(access)["jti"]
         cache.delete(TokenManager.BLACKLIST_CACHE_KEY.format(jti=jti))
     assert client.get("/api/auth/check-auth", headers=auth(access)).status_code == 401
+
+
+def test_reset_password_keeps_token_when_before_password_change_rejects(app, client):
+    signup(client)
+    token = _reset_token(app, client)
+    reject_calls = []
+
+    def _reject_weak(user_id, info):
+        reject_calls.append((user_id, info))
+        if len(reject_calls) == 1:
+            raise ValueError("Password reused")
+
+    app.extensions["authsvc"].hooks.register("before_password_change", _reject_weak)
+    bad = client.post(f"/api/auth/reset-password/{token}", json={"password": "reused-pass-1"})
+    assert bad.status_code == 400
+    assert "Password reused" in bad.get_json()["error"]
+
+    ok = client.post(f"/api/auth/reset-password/{token}", json={"password": "brand-new-pass-2"})
+    assert ok.status_code == 200
+    assert login(client, password="brand-new-pass-2").status_code == 200
+
+
+def test_empty_string_cors_origins_falls_back_to_derived():
+    from flask import Flask
+    from flask_headless_auth import AuthSvc
+    from conftest import SECRET
+
+    app = Flask(__name__)
+    app.config.update(
+        SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
+        SECRET_KEY=SECRET,
+        JWT_SECRET_KEY=SECRET,
+        RATELIMIT_ENABLED=False,
+        FRONTEND_URL="https://app.example.com",
+        AUTHSVC_CORS_ORIGINS="",
+    )
+    AuthSvc(app)
+    resp = app.test_client().get("/api/auth/oauth/providers", headers={"Origin": "https://app.example.com"})
+    assert resp.headers.get("Access-Control-Allow-Origin") == "https://app.example.com"
+    assert resp.headers.get("Access-Control-Allow-Credentials") == "true"
+
+    app_off = Flask(__name__)
+    app_off.config.update(
+        SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
+        SECRET_KEY=SECRET,
+        JWT_SECRET_KEY=SECRET,
+        RATELIMIT_ENABLED=False,
+        FRONTEND_URL="https://app.example.com",
+        AUTHSVC_CORS_ORIGINS=[],
+    )
+    auth_off = AuthSvc(app_off)
+    assert auth_off.cors_origins == []
+
+
+def test_app_provided_limiter_still_enforces_route_limits():
+    from flask import Flask
+    from flask_limiter import Limiter
+    from flask_limiter.util import get_remote_address
+    from flask_headless_auth import AuthSvc
+    from conftest import SECRET
+
+    app = Flask(__name__)
+    app.config.update(
+        SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
+        SECRET_KEY=SECRET,
+        JWT_SECRET_KEY=SECRET,
+        RATELIMIT_ENABLED=True,
+        RATELIMIT_STORAGE_URI="memory://",
+        AUTHSVC_RATE_LIMIT_LOGIN="2 per minute",
+    )
+    Limiter(key_func=get_remote_address, app=app)
+    AuthSvc(app)
+    c = app.test_client()
+    statuses = [c.post("/api/auth/login", json={"email": "nobody@example.com", "password": "wrong"}).status_code
+                for _ in range(3)]
+    assert statuses == [401, 401, 429]
+
+
+def test_email_lookup_skips_lower_fallback_on_mysql(monkeypatch):
+    from flask_headless_auth.data_access import SQLAlchemyUserRepository
+
+    app, authsvc = build_app()
+    with app.app_context():
+        repo = SQLAlchemyUserRepository(user_model=authsvc.user_model)
+        called = []
+        import sqlalchemy
+
+        orig_lower = sqlalchemy.func.lower
+
+        def _spy_lower(*args, **kwargs):
+            called.append(args)
+            return orig_lower(*args, **kwargs)
+
+        monkeypatch.setattr(sqlalchemy.func, "lower", _spy_lower)
+        monkeypatch.setattr(repo, "_session_dialect_name", lambda: "mysql")
+        assert repo.find_user_by_email("missing@example.com") is None
+        assert called == []
+
+        monkeypatch.setattr(repo, "_session_dialect_name", lambda: "sqlite")
+        assert repo.find_user_by_email("missing@example.com") is None
+        assert len(called) == 1

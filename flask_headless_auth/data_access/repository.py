@@ -89,15 +89,31 @@ class SQLAlchemyUserRepository(UserDataAccess):
         user = self._find_user_model_by_email(email)
         return self._to_dict(user, include_password_hash=include_password_hash) if user else None
 
+    @staticmethod
+    def _lower_fallback_enabled() -> bool:
+        try:
+            from flask import current_app, has_app_context
+            return bool(has_app_context() and current_app.config.get('AUTHSVC_EMAIL_LOWER_FALLBACK'))
+        except Exception:
+            return False
+
+    def _session_dialect_name(self) -> str:
+        try:
+            bind = self.User.query.session.get_bind()
+            return (getattr(getattr(bind, 'dialect', None), 'name', '') or '').lower()
+        except Exception:
+            return ''
+
     def _find_user_model_by_email(self, email):
         """Case-insensitive email lookup that still uses the email index.
 
         New rows are stored normalized (stripped, lowercased), so the exact
         match on the normalized value hits the unique index for them. Rows
         written with mixed case by 0.2.x only match the ``lower()`` fallback,
-        which can't use a plain index; it only runs on a miss. On MySQL with
-        a case-insensitive collation (the default) the first query already
-        matches those rows.
+        which can't use a plain index; it only runs on a miss. On MySQL/MariaDB
+        with a case-insensitive collation (the default) the first query already
+        matches those rows, so skip the full-table ``lower()`` scan on misses
+        unless ``AUTHSVC_EMAIL_LOWER_FALLBACK`` is explicitly enabled.
         """
         if not isinstance(email, str) or not email.strip():
             return None
@@ -105,6 +121,8 @@ class SQLAlchemyUserRepository(UserDataAccess):
         user = self.User.query.filter_by(email=normalized).first()
         if user is not None:
             return user
+        if self._session_dialect_name() in ('mysql', 'mariadb') and not self._lower_fallback_enabled():
+            return None
         from sqlalchemy import func
         return (self.User.query
                 .filter(func.lower(self.User.email) == normalized)

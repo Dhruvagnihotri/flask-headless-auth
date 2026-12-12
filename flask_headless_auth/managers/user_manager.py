@@ -739,19 +739,12 @@ class UserManager:
             'error_code': 'INVALID_TOKEN'
         }), 400)
 
-        consume = getattr(self.user_data_access, 'consume_password_reset_token', None)
-        if consume is not None:
-            # Atomic validate-and-burn: two concurrent submissions of the same
-            # link can't both reset the password.
-            user_id = consume(token)
-            if not user_id:
-                return invalid
-        else:
-            # Custom UserDataAccess implementations without the atomic method.
-            user_id = self.user_data_access.verify_password_reset_token(token)
-            if not user_id:
-                return invalid
-            self.user_data_access.invalidate_password_reset_token(token)
+        # Validate without burning first so a before_password_change rejection
+        # (for instance password reuse / strength rules) does not leave the
+        # user with a dead reset link.
+        user_id = self.user_data_access.verify_password_reset_token(token)
+        if not user_id:
+            return invalid
 
         hooks = self._get_hooks()
         if hooks and hooks.has_hooks('before_password_change'):
@@ -759,6 +752,18 @@ class UserManager:
                 hooks.fire('before_password_change', user_id, {'method': 'reset_token'})
             except ValueError as exc:
                 return jsonify({'error': str(exc)}), 400
+
+        consume = getattr(self.user_data_access, 'consume_password_reset_token', None)
+        if consume is not None:
+            # Atomic validate-and-burn: two concurrent submissions of the same
+            # link can't both reset the password.
+            consumed_id = consume(token)
+            if not consumed_id:
+                return invalid
+            user_id = consumed_id
+        else:
+            # Custom UserDataAccess implementations without the atomic method.
+            self.user_data_access.invalidate_password_reset_token(token)
 
         new_hash = self.user_data_access.set_password(new_password)
         self.user_data_access.update_user(user_id, {'password_hash': new_hash})

@@ -4,6 +4,15 @@ All notable changes to `flask-headless-auth`. Versions follow semver; while
 the major version is 0, a minor bump (0.2 to 0.3) may change behavior, and
 those changes are listed under "Upgrading".
 
+## 0.3.1 (2026-12-12)
+
+### Fixed
+- **MySQL email misses no longer run an unindexed `lower(email)` full table scan.** `_find_user_model_by_email` skips the fallback `func.lower()` scan on MySQL and MariaDB (whose default collations are already case-insensitive on the indexed lookup) unless `AUTHSVC_EMAIL_LOWER_FALLBACK=True`.
+- **Password reset token stays valid when `before_password_change` rejects.** `reset_password` now runs `verify_password_reset_token` and `before_password_change` before burning the reset token via `consume_password_reset_token`.
+- **`AUTHSVC_CORS_ORIGINS=""` falls back to derived origins.** Empty or whitespace-only string configs are treated as unset, while an explicit empty list `[]` still disables CORS.
+- **CSRF origin guard hardening.** Comparisons against `AUTHSVC_CORS_ORIGINS` and `AUTHSVC_CSRF_TRUSTED_ORIGINS` are case-insensitive, same-host matching verifies scheme as well as host, and `AUTHSVC_CSRF_EXEMPT_PATHS` enforces path segment boundaries.
+- **App-provided `Limiter` instances enforce `AUTHSVC_RATE_LIMIT_*`.** When the host app initializes its own `Flask-Limiter` before `AuthSvc(app)`, `AuthSvc` adopts that initialized limiter instead of binding routes to the uninitialized package singleton.
+
 ## 0.3.0 (2026-12-12)
 
 A security hardening release. Most changes are invisible to apps that use the
