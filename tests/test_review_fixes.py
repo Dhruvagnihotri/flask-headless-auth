@@ -795,10 +795,10 @@ def test_every_error_has_error_code_and_message(app, client):
     bad = client.post("/api/auth/register", json={"email": "x"})
     body = bad.get_json()
     assert body["error"] == "Email and password are required"
-    assert body["code"] == "bad_request" and body["message"] == "Email and password are required"
+    assert body["code"] == "missing_credentials" and body["message"] == "Email and password are required"
 
     wrong = login(client, email="nobody@example.com", password="nope").get_json()
-    assert wrong["code"] == "unauthorized" and wrong["message"] == "Invalid email or password"
+    assert wrong["code"] == "invalid_credentials" and wrong["message"] == "Invalid email or password"
 
     missing = client.get("/api/auth/user/@me").get_json()
     assert missing["code"] == "token_missing" and missing["msg"] and missing["message"]

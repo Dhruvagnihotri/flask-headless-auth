@@ -619,6 +619,15 @@ class AuthSvc:
         from flask_headless_auth.extensions import get_limiter
         
         if app.config.get('RATELIMIT_ENABLED', True):
+            # Flask-Limiter only parses RATELIMIT_DEFAULT as one string
+            # ("a; b"). Before 0.3.0 the key was never read (constructor
+            # defaults won), so apps that set it as a list worked by accident;
+            # now that it is honoured a list raised ValueError on every
+            # request (or was silently swallowed with RATELIMIT_SWALLOW_ERRORS).
+            default_limits = app.config.get('RATELIMIT_DEFAULT')
+            if isinstance(default_limits, (list, tuple)):
+                app.config['RATELIMIT_DEFAULT'] = '; '.join(
+                    str(v).strip() for v in default_limits if str(v).strip())
             self.limiter = get_limiter()
             
             if 'limiter' not in app.extensions:

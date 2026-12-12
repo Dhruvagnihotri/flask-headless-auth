@@ -59,6 +59,19 @@ KNOWN_MESSAGES = {
     'oauth_failed': 'Sign-in failed. Please try again.',
 }
 
+#: Stable machine codes for the sentence-style ``error`` values the most
+#: common routes return. Without these every one of them collapsed to the
+#: status fallback ('bad_request' / 'unauthorized'), so a client could not
+#: tell "email taken" from "bad email", and an app's own after_request that
+#: only adds ``code`` when it is missing (PDFCourt's register diagnostics)
+#: never got the chance. Values match the codes PDFCourt already ships.
+KNOWN_ERROR_CODES = {
+    'Email is already registered': 'email_already_registered',
+    'Invalid email format': 'invalid_email_format',
+    'Email and password are required': 'missing_credentials',
+    'Invalid email or password': 'invalid_credentials',
+}
+
 _GENERIC_MESSAGES = {
     400: 'The request could not be processed.',
     401: 'You need to sign in to do that.',
@@ -80,6 +93,8 @@ def _derive_code(body, status):
     error = body.get('error')
     if isinstance(error, str) and _SNAKE_CODE.match(error):
         return error
+    if isinstance(error, str) and error in KNOWN_ERROR_CODES:
+        return KNOWN_ERROR_CODES[error]
     return _status_code_name(status)
 
 

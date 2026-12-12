@@ -185,16 +185,27 @@ class UserManager:
         # either by assigning keys on the dict it receives or by returning a
         # dict of overrides.
         client_keys = set(user_data)
+        client_body = dict(user_data)
         user_data = _TrackingDict(user_data)
         hooks = self._get_hooks()
         overrides = None
+        allowed_signup_keys = {'email', 'password'} | _signup_fields()
         if hooks and hooks.has_hooks('before_signup'):
             try:
                 returned = hooks.fire('before_signup', user_data)
             except ValueError as exc:
                 return jsonify({'error': str(exc)}), 400
             if isinstance(returned, dict) and returned is not user_data:
-                overrides = dict(returned)
+                # A hook that returns a modified COPY of the body
+                # (``return {**data, 'x': 1}``) hands back every client key
+                # too. Treat a client key whose value came back unchanged as
+                # pass-through, not a server decision, or the copy would
+                # re-admit client-chosen role_id / plan / tenant columns.
+                overrides = {
+                    k: v for k, v in returned.items()
+                    if k not in client_keys or k in allowed_signup_keys
+                    or k in user_data.assigned or v != client_body.get(k)
+                }
 
         # Clients must not choose their own privileges or verification state
         # at signup. create_user() maps arbitrary keys onto model columns, so
@@ -205,7 +216,6 @@ class UserManager:
         # server-side decision). 0.3.0 tracks hook writes explicitly; the old
         # identity check (`is not`) dropped a hook's value whenever it equalled
         # the client's (small ints and interned strings are the same object).
-        allowed_signup_keys = {'email', 'password'} | _signup_fields()
         server_keys = set(user_data.assigned) | set(overrides or ())
         kept = {
             k: v for k, v in user_data.items()

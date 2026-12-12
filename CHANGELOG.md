@@ -59,7 +59,9 @@ behavior.
    `/oauth/exchange` and `/request-password-reset` have per-IP limits
    (`AUTHSVC_RATE_LIMIT_*`, set one to `None` to disable it). Also,
    `RATELIMIT_DEFAULT` is now actually honoured (it used to be overridden by a
-   hard-coded 50000/day, 5000/hour). Behind a proxy, apply
+   hard-coded 50000/day, 5000/hour); a list value such as
+   `["1000 per minute", "20000 per hour"]` is joined into the single
+   `"a; b"` string Flask-Limiter expects. Behind a proxy, apply
    `werkzeug.middleware.proxy_fix.ProxyFix` or every client shares one IP.
    Password reset emails to one account are limited to one per
    `AUTHSVC_PASSWORD_RESET_COOLDOWN_SECONDS` (60); suppressed requests get
